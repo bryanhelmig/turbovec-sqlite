@@ -131,13 +131,15 @@ def exact_top_k(database: list[bytes], vector: bytes, dimensions: int, k: int):
     return [rowid for _, rowid in scored[:k]]
 
 
-def common_contract(engine: Engine, dimensions: int, vectors: list[bytes], queries: list[bytes], k: int):
-    """Exercise the common portable subset independently of benchmark timing."""
+def common_contract(engine: Engine, dimensions: int, vectors: list[bytes], queries: list[bytes], k: int) -> str:
+    """Check the common SQL contract and return the loaded extension version."""
     count = 128
     check_k = min(k, 10)
     with tempfile.TemporaryDirectory(prefix="turbovec-vec-correctness-") as directory:
         database = Path(directory) / f"{engine.name}.db"
         connection = connect(database, engine.extension)
+        version_sql = "select vec_version()" if engine.name == "sqlite-vec" else "select turbovec_version()"
+        version = connection.execute(version_sql).fetchone()[0].removeprefix("v")
         connection.execute(engine.create_sql)
         with connection:
             connection.executemany(
@@ -158,12 +160,12 @@ def common_contract(engine: Engine, dimensions: int, vectors: list[bytes], queri
         connection.execute("begin immediate")
         connection.execute(
             "insert into vectors(rowid, embedding) values (?, ?)",
-            (count + 1, queries[1]),
+            (count + 1, queries[-1]),
         )
         connection.rollback()
         if connection.execute("select count(*) from vectors").fetchone()[0] != count:
             raise AssertionError(f"{engine.name} did not roll back an insert")
-        if count + 1 in query(connection, engine, queries[1], check_k):
+        if count + 1 in query(connection, engine, queries[-1], check_k):
             raise AssertionError(f"{engine.name} searched a rolled-back row")
 
         connection.execute("delete from vectors where rowid = ?", (count,))
@@ -180,6 +182,7 @@ def common_contract(engine: Engine, dimensions: int, vectors: list[bytes], queri
         if actual_after_reopen != expected_after_reopen:
             raise AssertionError(f"{engine.name} changed results after reopen")
         reopened.close()
+        return version
 
 
 def run_engine(
@@ -307,8 +310,10 @@ def main() -> None:
         ),
     ]
 
-    for engine in engines:
-        common_contract(engine, args.dimensions, vectors, queries, args.k)
+    versions = {
+        engine.name: common_contract(engine, args.dimensions, vectors, queries, args.k)
+        for engine in engines
+    }
 
     runs: dict[str, list[Run]] = {engine.name: [] for engine in engines}
     with tempfile.TemporaryDirectory(prefix="turbovec-vec-benchmark-") as directory:
@@ -338,8 +343,8 @@ def main() -> None:
         "platform": platform.platform(),
         "machine": platform.machine(),
         "rayon_num_threads": os.environ.get("RAYON_NUM_THREADS", "default"),
-        "sqlite_vec_version": "0.1.9",
-        "turbovec_sqlite_version": "0.1.4",
+        "sqlite_vec_version": versions["sqlite-vec"],
+        "turbovec_sqlite_version": versions[args.score_engine],
         "metric": {
             "name": "quality-adjusted queries per second",
             "engine": args.score_engine,
