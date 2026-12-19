@@ -1,0 +1,5 @@
+[advisories]
+# This advisory covers the SQLite C source included with libsqlite3-sys.
+# Both builds call the host API. scripts/test.sh enforces that invariant,
+# and SECURITY.md describes the required host patch for untrusted files.
+ignore = ["RUSTSEC-2026-0459"]

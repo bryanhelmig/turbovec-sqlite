@@ -36,6 +36,13 @@ case "$(uname -s)" in
 esac
 
 cd "$repo_root"
+# Keep the single exception in .cargo/audit.toml specific to host SQLite.
+# Check the resolved feature set, including features added by dependencies.
+features=$(cargo tree --locked --target all -p libsqlite3-sys -e normal --depth 0 -f '{f}')
+if [[ ",$features," != *,loadable_extension,* || ",$features," == *,bundled* ]]; then
+  echo "Reassess RUSTSEC-2026-0459 before shipping these SQLite features: $features" >&2
+  exit 1
+fi
 cargo build --release --locked
 
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/turbovec-sqlite-test.XXXXXX")
