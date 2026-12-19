@@ -108,8 +108,10 @@ Delete a vector:
 delete from document_vectors where rowid = :id;
 ```
 
-Run filtered KNN. The `rowid IN` subquery is pushed into the compressed scan,
-so this returns the true top 10 among eligible rows under TurboVec's score.
+Run filtered KNN. TurboVec restricts the search to the rowids from the
+`rowid IN` subquery before selecting candidates. A full scan returns the
+top 10 eligible rows under the compressed score. On large indexes, staged
+search can miss a higher-scoring eligible row.
 
 ```sql
 select rowid, score
@@ -137,7 +139,12 @@ join document_vectors v
 order by q.qid, v.score desc;
 ```
 
-Scores are approximate inner products; larger is better. Normalize vectors
+You can also supply `v.k = q.requested_count` to vary the count per query.
+With an explicit `k`, SQLite sorts and paginates the returned candidates.
+For example, `k = 20 ORDER BY rowid LIMIT 5` selects the five smallest rowids
+among the 20 nearest candidates. Without `k`, use `ORDER BY score DESC LIMIT n`.
+
+Scores are approximate inner products. Larger is better. Normalize vectors
 when cosine ranking is desired. Ordinary `UPDATE` is not supported—use
 `INSERT OR REPLACE`.
 
@@ -164,9 +171,10 @@ See [`examples/demo.sql`](examples/demo.sql) for a complete CLI example.
 
 The warm index is per connection, and a connection loads it only for its
 first search or for a commit that compacts. Loading remains O(index), so hold a
-connection open for searches when the host permits it. A connection that only
-writes never loads it: rowid checks, rowid lookups, and `count(*)` read the
-`<name>_ids` shadow table instead. On a 1,000,000-row, 1,536-dimensional index
+connection open for searches when the host permits it. Rowid checks, point
+lookups, and `count(*)` can read the `<name>_ids` shadow table. A writer can
+skip loading the index until compaction. Bases smaller than 1 MiB compact
+on every write transaction. On a 1,000,000-row, 1,536-dimensional index
 (745 MiB base), a one-row delete-and-insert commit from a fresh process took
 0.8 ms and 24.5 MiB peak RSS, against 468 ms and 830 MiB in 0.2.0, with a warm
 page cache. Since 0.1.6, ordinary write cost is proportional to the changes:
@@ -174,9 +182,10 @@ page cache. Since 0.1.6, ordinary write cost is proportional to the changes:
 - deletes append rowids;
 - inserts and replacements append rowids plus float32 vectors;
 - a no-op transaction writes nothing;
-- lazy compaction occasionally rebuilds the base image after deltas reach 25%
-  of the base, 16 MiB, or 25% of the row count (with sensible minimums), and
-  never lets deltas outgrow the base image itself.
+- compaction rebuilds the base when deltas reach either the byte budget or
+  the operation budget. The byte budget is 25% of the base with a 16 MiB
+  minimum, capped at the base size. The operation budget is 25% of the
+  current row count with a 10,000-operation minimum.
 
 A reader holding a connection open no longer rebuilds its warm index when
 another connection commits: it replays only the committed delta batches. On a

@@ -379,6 +379,21 @@ def format_checks(extension: Path) -> None:
         plain.close()
 
 
+def legacy_rename_and_drop(extension: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="turbovec-legacy-ddl-") as directory:
+        database = Path(directory) / "legacy.db"
+        build(extension, database, rows=3)
+        downgrade(database)
+        db = connect(extension, database)
+        db.execute("alter table v rename to renamed")
+        assert db.execute("select count(*) from renamed").fetchone() == (3,)
+        assert db.execute("select count(*) from renamed_meta").fetchone() == (1,)
+        assert not tables(db)
+        db.execute("drop table renamed")
+        assert not db.execute("select name from sqlite_schema where type='table'").fetchall()
+        db.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("extension", type=Path)
@@ -400,6 +415,7 @@ def main() -> None:
         + (" (with the 0.2.0 build)" if legacy else " (simulated 0.2.0 layout)")
     )
     format_checks(extension)
+    legacy_rename_and_drop(extension)
     print("turbovec0 storage format checks passed")
 
 

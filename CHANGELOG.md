@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Restrict rename and drop to the active storage layout. Current indexes
+  leave unrelated `_meta` tables and empty legacy metadata tables alone.
+- Check stored row and delta totals on load, reader catch-up, and
+  `turbovec_info()`. Missing leading replacement batches now produce an
+  error on load instead of silently returning stale vectors.
+- Remove repeated scans of the transaction log during bulk inserts and
+  deletes. Warm readers can replay the first delta after a compaction.
+  The storage format is unchanged.
+- Allow joined queries to supply `k` per row. An explicit `k` defines the
+  candidate set before SQLite orders or paginates it. Selecting `k` now
+  returns its supplied value. A NULL rowid equality matches no rows.
+- Update `crc32fast` to 1.5.6, `serde_json` to 1.0.157, and the pinned
+  Python, Node and Go setup actions. Keep SQLite 3.44 support.
+
 ## 0.4.2 — 2026-11-03
 
 - Update `serde_json` from 1.0.151 to 1.0.154. The parser now reports

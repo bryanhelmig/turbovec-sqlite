@@ -119,6 +119,11 @@ def main() -> None:
 
         chosen = expected[0][0]
         assert search(connection, query, "rowid=?", (chosen,))[0][0] == chosen
+        for predicate_null in ("rowid=?", "rowid in (?)"):
+            assert search(connection, query, predicate_null, (None,)) == []
+            assert connection.execute(
+                f"select rowid from vectors where {predicate_null}", (None,)
+            ).fetchall() == []
         assert [
             row[0]
             for row in search(
@@ -129,6 +134,35 @@ def main() -> None:
             row[0]
             for row in search(connection, query, f"k=10 and {predicate}", tail="")
         ] == [rowid for rowid, _ in expected]
+
+        # When k is explicit, SQLite applies the outer ordering and page
+        # boundaries to all k candidates, including a non-score ordering.
+        page = connection.execute(
+            "select rowid,k from vectors where embedding match ? "
+            f"and k=10 and {predicate} order by rowid limit 3 offset 2", (query,)
+        ).fetchall()
+        assert page == [(rowid, 10) for rowid, _ in sorted(expected)[2:5]], page
+        three = search(connection, query, "k=3", tail="")
+        assert search(connection, query, "k=3", tail="limit 5 offset 2") == three[2:]
+        assert search(connection, query, None, tail="limit -1 offset 250") == full[250:]
+        assert search(connection, query, None, tail="limit 2 offset -1") == full[:2]
+        assert search(connection, query, "k=0", tail="") == []
+
+        # The vector is constant but k depends on the outer loop. The same
+        # cursor is filtered repeatedly, including a zero-result iteration.
+        connection.execute("create table sizes(n integer)")
+        connection.executemany("insert into sizes values (?)", [(1,), (0,), (5,)])
+        batch = connection.execute(
+            "select sizes.n,v.rowid,v.k from vectors v join sizes on v.k=sizes.n "
+            "where v.embedding match ? order by sizes.n,v.score desc,v.rowid", (query,)
+        ).fetchall()
+        assert batch == [
+            (n, rowid, n) for n in (1, 5)
+            for rowid, _ in sorted(
+                search(connection, query, "k=?", (n,), tail=""),
+                key=lambda row: (-row[1], row[0]),
+            )
+        ], batch
 
         connection.close()
         reopened = connect(database, extension)
