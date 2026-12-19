@@ -60,15 +60,6 @@ const PLAN_ROWID_FILTER_IN: c_int = 0x100;
 /// proceed without, so it is the version the error names.
 const MIN_HOST_VERSION: c_int = 3_038_000;
 
-// sqlite3_api_routines pointer slots from SQLite's stable sqlite3ext.h ABI.
-// The IN callbacks were appended in SQLite 3.38; this project supports 3.44+.
-const API_LIBVERSION_NUMBER: usize = 67;
-const API_VTAB_CONFIG: usize = 177;
-const API_VTAB_RHS_VALUE: usize = 257;
-const API_VTAB_IN: usize = 259;
-const API_VTAB_IN_FIRST: usize = 260;
-const API_VTAB_IN_NEXT: usize = 261;
-
 type BestIndexCallback =
     unsafe extern "C" fn(*mut ffi::sqlite3_vtab, *mut ffi::sqlite3_index_info) -> c_int;
 type FilterCallback = unsafe extern "C" fn(
@@ -112,14 +103,27 @@ const _: () = assert!(
     "sqlite3_module layout changed; xIntegrity is no longer the 24th slot"
 );
 
-static ORIGINAL_BEST_INDEX: OnceLock<usize> = OnceLock::new();
-static ORIGINAL_FILTER: OnceLock<usize> = OnceLock::new();
+// The baseline bindings end before these five consecutive sqlite3ext.h
+// slots, added together in SQLite 3.38. Keep their C signatures at the
+// boundary so callers never convert integers back to function pointers.
+const API_VTAB_RHS_VALUE: usize = 257;
+
+#[repr(C)]
+struct PlannerApi {
+    rhs_value: Option<VtabRhsValueCallback>,
+    _distinct: Option<unsafe extern "C" fn(*mut ffi::sqlite3_index_info) -> c_int>,
+    in_constraint: Option<VtabInCallback>,
+    in_first: Option<VtabInIterCallback>,
+    in_next: Option<VtabInIterCallback>,
+}
+
+const _: () = assert!(size_of::<PlannerApi>() == 5 * size_of::<usize>());
+
+static ORIGINAL_BEST_INDEX: OnceLock<BestIndexCallback> = OnceLock::new();
+static ORIGINAL_FILTER: OnceLock<FilterCallback> = OnceLock::new();
 static HOST_VERSION: OnceLock<c_int> = OnceLock::new();
-static VTAB_CONFIG: OnceLock<usize> = OnceLock::new();
-static VTAB_RHS_VALUE: OnceLock<usize> = OnceLock::new();
-static VTAB_IN: OnceLock<usize> = OnceLock::new();
-static VTAB_IN_FIRST: OnceLock<usize> = OnceLock::new();
-static VTAB_IN_NEXT: OnceLock<usize> = OnceLock::new();
+static VTAB_CONFIG: OnceLock<VtabConfigCallback> = OnceLock::new();
+static PLANNER_API: OnceLock<PlannerApi> = OnceLock::new();
 
 thread_local! {
     static CURRENT_INDEX_INFO: Cell<*mut ffi::sqlite3_index_info> = const { Cell::new(ptr::null_mut()) };
@@ -132,29 +136,25 @@ pub(crate) unsafe fn initialize_api(api: *mut ffi::sqlite3_api_routines) {
     if api.is_null() {
         return;
     }
-    let slots = api.cast::<usize>();
-    let version_pointer = unsafe { *slots.add(API_LIBVERSION_NUMBER) };
-    if version_pointer == 0 {
+    let Some(version) = (unsafe { (*api).libversion_number }) else {
         return;
-    }
-    let version: unsafe extern "C" fn() -> c_int = unsafe { std::mem::transmute(version_pointer) };
+    };
     let host_version = unsafe { version() };
     let _ = HOST_VERSION.set(host_version);
     if host_version < MIN_HOST_VERSION {
         return;
     }
-    for (slot, destination) in [
-        (API_VTAB_CONFIG, &VTAB_CONFIG),
-        (API_VTAB_RHS_VALUE, &VTAB_RHS_VALUE),
-        (API_VTAB_IN, &VTAB_IN),
-        (API_VTAB_IN_FIRST, &VTAB_IN_FIRST),
-        (API_VTAB_IN_NEXT, &VTAB_IN_NEXT),
-    ] {
-        let pointer = unsafe { *slots.add(slot) };
-        if pointer != 0 {
-            let _ = destination.set(pointer);
-        }
+    if let Some(config) = unsafe { (*api).vtab_config } {
+        let _ = VTAB_CONFIG.set(config);
     }
+    // SAFETY: The version check guarantees the host table extends through
+    // vtab_in_next. SQLite's extension ABI only appends new routines.
+    PLANNER_API.get_or_init(|| unsafe {
+        api.cast::<usize>()
+            .add(API_VTAB_RHS_VALUE)
+            .cast::<PlannerApi>()
+            .read()
+    });
 }
 
 pub(crate) fn register(connection: &Connection) -> Result<()> {
@@ -175,11 +175,11 @@ pub(crate) fn register(connection: &Connection) -> Result<()> {
 }
 
 fn raw_module() -> *const ffi::sqlite3_module {
-    static MODULE_POINTER: OnceLock<usize> = OnceLock::new();
-    let pointer = *MODULE_POINTER.get_or_init(|| {
+    static MODULE: OnceLock<ModuleV4> = OnceLock::new();
+    let module = MODULE.get_or_init(|| {
         const RUSQLITE_MODULE: Module<TurboVecTable> = Module::update_module_with_tx();
         // Module is repr(transparent) over sqlite3_module. Copying it lets us
-        // fill the one callback Rusqlite does not yet expose in its builder.
+        // fill the callbacks that the Rusqlite builder does not expose.
         let mut module = unsafe {
             *(&RUSQLITE_MODULE as *const Module<TurboVecTable>).cast::<ffi::sqlite3_module>()
         };
@@ -191,17 +191,16 @@ fn raw_module() -> *const ffi::sqlite3_module {
         module.xShadowName = Some(shadow_name);
         let original_best_index = module.xBestIndex.expect("Rusqlite xBestIndex callback");
         let original_filter = module.xFilter.expect("Rusqlite xFilter callback");
-        let _ = ORIGINAL_BEST_INDEX.set(original_best_index as usize);
-        let _ = ORIGINAL_FILTER.set(original_filter as usize);
+        let _ = ORIGINAL_BEST_INDEX.set(original_best_index);
+        let _ = ORIGINAL_FILTER.set(original_filter);
         module.xBestIndex = Some(best_index_with_raw_info);
         module.xFilter = Some(filter_with_raw_args);
-        let module = ModuleV4 {
+        ModuleV4 {
             module,
             x_integrity: Some(integrity),
-        };
-        Box::into_raw(Box::new(module)) as usize
+        }
     });
-    pointer as *const ffi::sqlite3_module
+    ptr::from_ref(module).cast()
 }
 
 unsafe extern "C" fn best_index_with_raw_info(
@@ -209,13 +208,9 @@ unsafe extern "C" fn best_index_with_raw_info(
     info: *mut ffi::sqlite3_index_info,
 ) -> c_int {
     let previous = CURRENT_INDEX_INFO.with(|current| current.replace(info));
-    let callback: BestIndexCallback = unsafe {
-        std::mem::transmute(
-            *ORIGINAL_BEST_INDEX
-                .get()
-                .expect("original xBestIndex callback"),
-        )
-    };
+    let callback = ORIGINAL_BEST_INDEX
+        .get()
+        .expect("original xBestIndex callback");
     let result = unsafe { callback(table, info) };
     CURRENT_INDEX_INFO.with(|current| current.set(previous));
     result
@@ -229,8 +224,7 @@ unsafe extern "C" fn filter_with_raw_args(
     arguments: *mut *mut ffi::sqlite3_value,
 ) -> c_int {
     let previous = CURRENT_FILTER_ARGS.with(|current| current.replace((arguments, argument_count)));
-    let callback: FilterCallback =
-        unsafe { std::mem::transmute(*ORIGINAL_FILTER.get().expect("original xFilter callback")) };
+    let callback = ORIGINAL_FILTER.get().expect("original xFilter callback");
     let result = unsafe { callback(cursor, plan, index_string, argument_count, arguments) };
     CURRENT_FILTER_ARGS.with(|current| current.set(previous));
     result
@@ -258,10 +252,10 @@ fn current_filter_argument(index: usize) -> Result<*mut ffi::sqlite3_value> {
 }
 
 fn vtab_in(info: *mut ffi::sqlite3_index_info, index: usize, mode: c_int) -> Result<bool> {
-    let pointer = *VTAB_IN
+    let callback = PLANNER_API
         .get()
+        .and_then(|api| api.in_constraint)
         .ok_or_else(|| error("turbovec0 rowid IN pushdown requires SQLite 3.38 or newer"))?;
-    let callback: VtabInCallback = unsafe { std::mem::transmute(pointer) };
     Ok(unsafe { callback(info, index as c_int, mode) } != 0)
 }
 
@@ -270,8 +264,7 @@ fn vtab_in(info: *mut ffi::sqlite3_index_info, index: usize, mode: c_int) -> Res
 /// yet known, a non-integer — collapses to `None` instead of failing the
 /// statement.
 fn rhs_integer(info: *mut ffi::sqlite3_index_info, index: usize) -> Option<i64> {
-    let pointer = *VTAB_RHS_VALUE.get()?;
-    let callback: VtabRhsValueCallback = unsafe { std::mem::transmute(pointer) };
+    let callback = PLANNER_API.get()?.rhs_value?;
     let mut value = ptr::null_mut();
     if unsafe { callback(info, index as c_int, &mut value) } != ffi::SQLITE_OK || value.is_null() {
         return None;
@@ -288,14 +281,10 @@ fn rhs_integer(info: *mut ffi::sqlite3_index_info, index: usize) -> Option<i64> 
 }
 
 fn append_in_values(list: *mut ffi::sqlite3_value, ids: &mut Vec<u64>) -> Result<()> {
-    let first_pointer = *VTAB_IN_FIRST
+    let (first, next) = PLANNER_API
         .get()
+        .and_then(|api| api.in_first.zip(api.in_next))
         .ok_or_else(|| error("turbovec0 rowid IN pushdown requires SQLite 3.38 or newer"))?;
-    let next_pointer = *VTAB_IN_NEXT
-        .get()
-        .ok_or_else(|| error("turbovec0 rowid IN pushdown requires SQLite 3.38 or newer"))?;
-    let first: VtabInIterCallback = unsafe { std::mem::transmute(first_pointer) };
-    let next: VtabInIterCallback = unsafe { std::mem::transmute(next_pointer) };
     let mut value = ptr::null_mut();
     let mut result = unsafe { first(list, &mut value) };
     while result == ffi::SQLITE_OK {
@@ -1548,7 +1537,7 @@ impl TurboVecTable {
         // SQLITE_VTAB_CONSTRAINT_SUPPORT is the only config option here with
         // a variadic third argument. Rusqlite 0.40's convenience method omits
         // it, so call the host API-table function directly.
-        let pointer = *VTAB_CONFIG.get().ok_or_else(|| {
+        let callback = VTAB_CONFIG.get().ok_or_else(|| {
             // Naming the missing callback described the symptom. The cause is
             // almost always a host older than the callbacks this module needs,
             // which a static build inherits from whatever libsqlite3 it linked
@@ -1570,7 +1559,6 @@ impl TurboVecTable {
                 ),
             }
         })?;
-        let callback: VtabConfigCallback = unsafe { std::mem::transmute(pointer) };
         let result =
             unsafe { callback(db.handle(), ffi::SQLITE_VTAB_CONSTRAINT_SUPPORT, 1 as c_int) };
         if result != ffi::SQLITE_OK {
