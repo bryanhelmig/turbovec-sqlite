@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_int};
 use std::io::{self, Read, Write};
 use std::marker::PhantomData;
@@ -24,9 +25,8 @@ use turbovec::IdMapIndex;
 use crate::{IndexFormat, check_format, parse_vector};
 
 const MODULE_NAME: &CStr = c"turbovec0";
-/// Shadow tables a `turbovec0` table may own. `meta` is the 0.2.0 metadata
-/// table; an upgraded index keeps it empty, and a new one never creates it.
-const SHADOW_SUFFIXES: [&str; 4] = ["meta", "info", "ids", "chunks"];
+const LEGACY_SHADOWS: &[&str] = &["chunks", "meta"];
+const CURRENT_SHADOWS: &[&str] = &["chunks", "ids", "info"];
 /// The `_info` layout this build reads and writes. Raise it when a change
 /// must make this build refuse an index.
 const STORAGE_FORMAT: i64 = 1;
@@ -52,24 +52,13 @@ const PLAN_ROWID: c_int = 2;
 const PLAN_KNN: c_int = 3;
 const PLAN_KIND_MASK: c_int = 0x0f;
 const PLAN_HAS_K: c_int = 0x10;
-const PLAN_HAS_LIMIT: c_int = 0x20;
 const PLAN_HAS_OFFSET: c_int = 0x40;
-const PLAN_HAS_ROWID_FILTER: c_int = 0x80;
-const PLAN_ROWID_FILTER_IN: c_int = 0x100;
+const PLAN_HAS_ROWID_EQ: c_int = 0x80;
 
 /// Lowest host SQLite that exposes every API-table slot `turbovec0` reads. The
 /// project declares 3.44, but this is the version the module actually cannot
 /// proceed without, so it is the version the error names.
 const MIN_HOST_VERSION: c_int = 3_038_000;
-
-// sqlite3_api_routines pointer slots from SQLite's stable sqlite3ext.h ABI.
-// The IN callbacks were appended in SQLite 3.38; this project supports 3.44+.
-const API_LIBVERSION_NUMBER: usize = 67;
-const API_VTAB_CONFIG: usize = 177;
-const API_VTAB_RHS_VALUE: usize = 257;
-const API_VTAB_IN: usize = 259;
-const API_VTAB_IN_FIRST: usize = 260;
-const API_VTAB_IN_NEXT: usize = 261;
 
 type BestIndexCallback =
     unsafe extern "C" fn(*mut ffi::sqlite3_vtab, *mut ffi::sqlite3_index_info) -> c_int;
@@ -114,14 +103,27 @@ const _: () = assert!(
     "sqlite3_module layout changed; xIntegrity is no longer the 24th slot"
 );
 
-static ORIGINAL_BEST_INDEX: OnceLock<usize> = OnceLock::new();
-static ORIGINAL_FILTER: OnceLock<usize> = OnceLock::new();
+// The baseline bindings end before these five consecutive sqlite3ext.h
+// slots, added together in SQLite 3.38. Keep their C signatures at the
+// boundary so callers never convert integers back to function pointers.
+const API_VTAB_RHS_VALUE: usize = 257;
+
+#[repr(C)]
+struct PlannerApi {
+    rhs_value: Option<VtabRhsValueCallback>,
+    _distinct: Option<unsafe extern "C" fn(*mut ffi::sqlite3_index_info) -> c_int>,
+    in_constraint: Option<VtabInCallback>,
+    in_first: Option<VtabInIterCallback>,
+    in_next: Option<VtabInIterCallback>,
+}
+
+const _: () = assert!(size_of::<PlannerApi>() == 5 * size_of::<usize>());
+
+static ORIGINAL_BEST_INDEX: OnceLock<BestIndexCallback> = OnceLock::new();
+static ORIGINAL_FILTER: OnceLock<FilterCallback> = OnceLock::new();
 static HOST_VERSION: OnceLock<c_int> = OnceLock::new();
-static VTAB_CONFIG: OnceLock<usize> = OnceLock::new();
-static VTAB_RHS_VALUE: OnceLock<usize> = OnceLock::new();
-static VTAB_IN: OnceLock<usize> = OnceLock::new();
-static VTAB_IN_FIRST: OnceLock<usize> = OnceLock::new();
-static VTAB_IN_NEXT: OnceLock<usize> = OnceLock::new();
+static VTAB_CONFIG: OnceLock<VtabConfigCallback> = OnceLock::new();
+static PLANNER_API: OnceLock<PlannerApi> = OnceLock::new();
 
 thread_local! {
     static CURRENT_INDEX_INFO: Cell<*mut ffi::sqlite3_index_info> = const { Cell::new(ptr::null_mut()) };
@@ -134,29 +136,25 @@ pub(crate) unsafe fn initialize_api(api: *mut ffi::sqlite3_api_routines) {
     if api.is_null() {
         return;
     }
-    let slots = api.cast::<usize>();
-    let version_pointer = unsafe { *slots.add(API_LIBVERSION_NUMBER) };
-    if version_pointer == 0 {
+    let Some(version) = (unsafe { (*api).libversion_number }) else {
         return;
-    }
-    let version: unsafe extern "C" fn() -> c_int = unsafe { std::mem::transmute(version_pointer) };
+    };
     let host_version = unsafe { version() };
     let _ = HOST_VERSION.set(host_version);
     if host_version < MIN_HOST_VERSION {
         return;
     }
-    for (slot, destination) in [
-        (API_VTAB_CONFIG, &VTAB_CONFIG),
-        (API_VTAB_RHS_VALUE, &VTAB_RHS_VALUE),
-        (API_VTAB_IN, &VTAB_IN),
-        (API_VTAB_IN_FIRST, &VTAB_IN_FIRST),
-        (API_VTAB_IN_NEXT, &VTAB_IN_NEXT),
-    ] {
-        let pointer = unsafe { *slots.add(slot) };
-        if pointer != 0 {
-            let _ = destination.set(pointer);
-        }
+    if let Some(config) = unsafe { (*api).vtab_config } {
+        let _ = VTAB_CONFIG.set(config);
     }
+    // SAFETY: The version check guarantees the host table extends through
+    // vtab_in_next. SQLite's extension ABI only appends new routines.
+    PLANNER_API.get_or_init(|| unsafe {
+        api.cast::<usize>()
+            .add(API_VTAB_RHS_VALUE)
+            .cast::<PlannerApi>()
+            .read()
+    });
 }
 
 pub(crate) fn register(connection: &Connection) -> Result<()> {
@@ -177,11 +175,11 @@ pub(crate) fn register(connection: &Connection) -> Result<()> {
 }
 
 fn raw_module() -> *const ffi::sqlite3_module {
-    static MODULE_POINTER: OnceLock<usize> = OnceLock::new();
-    let pointer = *MODULE_POINTER.get_or_init(|| {
+    static MODULE: OnceLock<ModuleV4> = OnceLock::new();
+    let module = MODULE.get_or_init(|| {
         const RUSQLITE_MODULE: Module<TurboVecTable> = Module::update_module_with_tx();
         // Module is repr(transparent) over sqlite3_module. Copying it lets us
-        // fill the one callback Rusqlite does not yet expose in its builder.
+        // fill the callbacks that the Rusqlite builder does not expose.
         let mut module = unsafe {
             *(&RUSQLITE_MODULE as *const Module<TurboVecTable>).cast::<ffi::sqlite3_module>()
         };
@@ -193,17 +191,16 @@ fn raw_module() -> *const ffi::sqlite3_module {
         module.xShadowName = Some(shadow_name);
         let original_best_index = module.xBestIndex.expect("Rusqlite xBestIndex callback");
         let original_filter = module.xFilter.expect("Rusqlite xFilter callback");
-        let _ = ORIGINAL_BEST_INDEX.set(original_best_index as usize);
-        let _ = ORIGINAL_FILTER.set(original_filter as usize);
+        let _ = ORIGINAL_BEST_INDEX.set(original_best_index);
+        let _ = ORIGINAL_FILTER.set(original_filter);
         module.xBestIndex = Some(best_index_with_raw_info);
         module.xFilter = Some(filter_with_raw_args);
-        let module = ModuleV4 {
+        ModuleV4 {
             module,
             x_integrity: Some(integrity),
-        };
-        Box::into_raw(Box::new(module)) as usize
+        }
     });
-    pointer as *const ffi::sqlite3_module
+    ptr::from_ref(module).cast()
 }
 
 unsafe extern "C" fn best_index_with_raw_info(
@@ -211,13 +208,9 @@ unsafe extern "C" fn best_index_with_raw_info(
     info: *mut ffi::sqlite3_index_info,
 ) -> c_int {
     let previous = CURRENT_INDEX_INFO.with(|current| current.replace(info));
-    let callback: BestIndexCallback = unsafe {
-        std::mem::transmute(
-            *ORIGINAL_BEST_INDEX
-                .get()
-                .expect("original xBestIndex callback"),
-        )
-    };
+    let callback = ORIGINAL_BEST_INDEX
+        .get()
+        .expect("original xBestIndex callback");
     let result = unsafe { callback(table, info) };
     CURRENT_INDEX_INFO.with(|current| current.set(previous));
     result
@@ -231,8 +224,7 @@ unsafe extern "C" fn filter_with_raw_args(
     arguments: *mut *mut ffi::sqlite3_value,
 ) -> c_int {
     let previous = CURRENT_FILTER_ARGS.with(|current| current.replace((arguments, argument_count)));
-    let callback: FilterCallback =
-        unsafe { std::mem::transmute(*ORIGINAL_FILTER.get().expect("original xFilter callback")) };
+    let callback = ORIGINAL_FILTER.get().expect("original xFilter callback");
     let result = unsafe { callback(cursor, plan, index_string, argument_count, arguments) };
     CURRENT_FILTER_ARGS.with(|current| current.set(previous));
     result
@@ -260,26 +252,11 @@ fn current_filter_argument(index: usize) -> Result<*mut ffi::sqlite3_value> {
 }
 
 fn vtab_in(info: *mut ffi::sqlite3_index_info, index: usize, mode: c_int) -> Result<bool> {
-    let pointer = *VTAB_IN
+    let callback = PLANNER_API
         .get()
+        .and_then(|api| api.in_constraint)
         .ok_or_else(|| error("turbovec0 rowid IN pushdown requires SQLite 3.38 or newer"))?;
-    let callback: VtabInCallback = unsafe { std::mem::transmute(pointer) };
     Ok(unsafe { callback(info, index as c_int, mode) } != 0)
-}
-
-/// The top-k a KNN plan will actually produce, when SQLite can tell us at plan
-/// time. A hidden `k=n` caps the search; otherwise LIMIT does. Both are often
-/// literals or already-bound values, and anything unavailable yields `None`
-/// rather than a guess.
-fn planned_k(k: Option<usize>, limit: Option<usize>) -> Option<i64> {
-    let value = |constraint: Option<usize>| -> Option<i64> {
-        rhs_integer(current_index_info().ok()?, constraint?)
-    };
-    match (value(k), value(limit)) {
-        (Some(k), Some(limit)) => Some(k.min(limit)),
-        (Some(only), None) | (None, Some(only)) => Some(only),
-        (None, None) => None,
-    }
 }
 
 /// A constraint's non-negative integer right-hand value, when SQLite knows it
@@ -287,8 +264,7 @@ fn planned_k(k: Option<usize>, limit: Option<usize>) -> Option<i64> {
 /// yet known, a non-integer — collapses to `None` instead of failing the
 /// statement.
 fn rhs_integer(info: *mut ffi::sqlite3_index_info, index: usize) -> Option<i64> {
-    let pointer = *VTAB_RHS_VALUE.get()?;
-    let callback: VtabRhsValueCallback = unsafe { std::mem::transmute(pointer) };
+    let callback = PLANNER_API.get()?.rhs_value?;
     let mut value = ptr::null_mut();
     if unsafe { callback(info, index as c_int, &mut value) } != ffi::SQLITE_OK || value.is_null() {
         return None;
@@ -304,27 +280,34 @@ fn rhs_integer(info: *mut ffi::sqlite3_index_info, index: usize) -> Option<i64> 
     (value >= 0).then_some(value)
 }
 
-fn append_in_values(list: *mut ffi::sqlite3_value, ids: &mut Vec<u64>) -> Result<()> {
-    let first_pointer = *VTAB_IN_FIRST
+/// Apply SQLite numeric affinity for lookup only. Writes still require an
+/// INTEGER. In particular, never round fractional values to a nearby rowid.
+fn lookup_rowid(value: *mut ffi::sqlite3_value) -> Option<u64> {
+    // SAFETY: xFilter and sqlite3_vtab_in_first/next supply protected values
+    // which are read before the callback returns or advances the iterator.
+    unsafe {
+        match ffi::sqlite3_value_numeric_type(value) {
+            ffi::SQLITE_INTEGER => u64::try_from(ffi::sqlite3_value_int64(value)).ok(),
+            ffi::SQLITE_FLOAT => {
+                let id = ffi::sqlite3_value_double(value);
+                (id >= 0.0 && id < -(i64::MIN as f64) && id.fract() == 0.0).then_some(id as u64)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn visit_in_values(argument: usize, mut visit: impl FnMut(u64)) -> Result<()> {
+    let list = current_filter_argument(argument)?;
+    let (first, next) = PLANNER_API
         .get()
+        .and_then(|api| api.in_first.zip(api.in_next))
         .ok_or_else(|| error("turbovec0 rowid IN pushdown requires SQLite 3.38 or newer"))?;
-    let next_pointer = *VTAB_IN_NEXT
-        .get()
-        .ok_or_else(|| error("turbovec0 rowid IN pushdown requires SQLite 3.38 or newer"))?;
-    let first: VtabInIterCallback = unsafe { std::mem::transmute(first_pointer) };
-    let next: VtabInIterCallback = unsafe { std::mem::transmute(next_pointer) };
     let mut value = ptr::null_mut();
     let mut result = unsafe { first(list, &mut value) };
     while result == ffi::SQLITE_OK {
-        match unsafe { ffi::sqlite3_value_type(value) } {
-            ffi::SQLITE_INTEGER => {
-                let rowid = unsafe { ffi::sqlite3_value_int64(value) };
-                if let Ok(id) = u64::try_from(rowid) {
-                    ids.push(id);
-                }
-            }
-            ffi::SQLITE_NULL => {}
-            _ => return Err(error("rowid allowlist values must be SQLite INTEGERs")),
+        if let Some(id) = lookup_rowid(value) {
+            visit(id);
         }
         result = unsafe { next(list, &mut value) };
     }
@@ -344,8 +327,9 @@ unsafe extern "C" fn shadow_name(name: *const c_char) -> c_int {
     }
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
     c_int::from(
-        SHADOW_SUFFIXES
+        CURRENT_SHADOWS
             .iter()
+            .chain(LEGACY_SHADOWS)
             .any(|suffix| name.eq_ignore_ascii_case(suffix.as_bytes())),
     )
 }
@@ -377,7 +361,13 @@ unsafe fn set_vtab_error(table: *mut ffi::sqlite3_vtab, message: &str) -> c_int 
 unsafe fn callback_result(table: *mut ffi::sqlite3_vtab, result: Result<()>) -> c_int {
     match result {
         Ok(()) => ffi::SQLITE_OK,
-        Err(cause) => unsafe { set_vtab_error(table, &cause.to_string()) },
+        Err(cause) => {
+            let code = unsafe { set_vtab_error(table, &cause.to_string()) };
+            match cause {
+                Error::SqliteFailure(err, _) if code != ffi::SQLITE_NOMEM => err.extended_code,
+                _ => code,
+            }
+        }
     }
 }
 
@@ -503,18 +493,6 @@ fn connection(handle: *mut ffi::sqlite3) -> Result<Connection> {
     unsafe { Connection::from_handle(handle) }
 }
 
-fn table_exists(connection: &Connection, database: &str, name: &str) -> Result<bool> {
-    connection.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM {}.sqlite_schema \
-             WHERE type='table' AND name=?1 COLLATE NOCASE)",
-            quote(database)
-        ),
-        [name],
-        |row| row.get(0),
-    )
-}
-
 /// Which table holds an index's metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
@@ -527,11 +505,32 @@ enum Layout {
 }
 
 fn detect_layout(connection: &Connection, database: &str, table: &str) -> Result<Layout> {
-    let info = table_exists(connection, database, &format!("{table}_info"))?;
-    let ids = table_exists(connection, database, &format!("{table}_ids"))?;
-    match (info, ids) {
-        (false, false) => Ok(Layout::Legacy),
-        (true, true) => Ok(Layout::Current),
+    // An upgrade creates both tables atomically. Observe them in one read.
+    let count: i64 = connection.query_row(
+        &format!(
+            "SELECT count(*) FROM {}.sqlite_schema \
+             WHERE type='table' AND name COLLATE NOCASE IN (?1, ?2)",
+            quote(database)
+        ),
+        [format!("{table}_info"), format!("{table}_ids")],
+        |row| row.get(0),
+    )?;
+    match count {
+        0 => Ok(Layout::Legacy),
+        2 => {
+            // Check the format before reading any version-specific columns.
+            let format: i64 = connection.query_row(
+                &format!(
+                    "SELECT format FROM {}.{} WHERE id=1",
+                    quote(database),
+                    quote(&format!("{table}_info"))
+                ),
+                [],
+                |row| row.get(0),
+            )?;
+            check_storage_format(format)?;
+            Ok(Layout::Current)
+        }
         _ => Err(error(format!(
             "turbovec0 {table} has only one of its _info and _ids shadow tables"
         ))),
@@ -576,12 +575,50 @@ fn sql_id(id: u64) -> Result<i64> {
 
 /// The `_info` row: everything a commit needs to decide between a delta and a
 /// compaction without loading the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Info {
     generation: i64,
     base_bytes: usize,
     row_count: usize,
     delta_bytes: usize,
     delta_operations: usize,
+}
+
+impl Info {
+    fn stored_len(&self) -> Result<i64> {
+        let bytes = sql_integer(self.base_bytes, "byte length")?;
+        Ok(if self.delta_bytes == 0 {
+            bytes
+        } else {
+            -bytes - 1
+        })
+    }
+
+    /// Compare the persisted counters with an independently replayed index.
+    /// A lost leading replacement batch can leave both the generation and
+    /// the row count intact. Only the delta totals expose that missing write.
+    fn validate(&self, actual: &Self) -> Result<()> {
+        if self.generation != actual.generation {
+            return Err(error("turbovec0 storage changed while loading its index"));
+        }
+        for (label, recorded, stored) in [
+            ("row count", self.row_count, actual.row_count),
+            ("base byte count", self.base_bytes, actual.base_bytes),
+            ("delta byte count", self.delta_bytes, actual.delta_bytes),
+            (
+                "delta operation count",
+                self.delta_operations,
+                actual.delta_operations,
+            ),
+        ] {
+            if recorded != stored {
+                return Err(error(format!(
+                    "turbovec0 _info records {label} {recorded}; storage holds {stored}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn read_info(connection: &Connection, info: &str) -> Result<Info> {
@@ -613,9 +650,18 @@ fn read_info(connection: &Connection, info: &str) -> Result<Info> {
     let count = |value: i64, label: &str| {
         usize::try_from(value).map_err(|_| error(format!("invalid turbovec0 {label} in _info")))
     };
+    let (base_bytes, has_deltas) = decode_byte_len(byte_len)?;
+    if generation < 0 || (has_deltas && generation == 0) {
+        return Err(error("invalid turbovec0 generation in _info"));
+    }
+    if has_deltas != (delta_bytes != 0) || has_deltas != (delta_operations != 0) {
+        return Err(error(
+            "turbovec0 delta marker disagrees with _info counters",
+        ));
+    }
     Ok(Info {
         generation,
-        base_bytes: decode_byte_len(byte_len)?.0,
+        base_bytes,
         row_count: count(row_count, "row count")?,
         delta_bytes: count(delta_bytes, "delta byte count")?,
         delta_operations: count(delta_operations, "delta operation count")?,
@@ -640,17 +686,12 @@ fn create_info_and_ids(connection: &Connection, names: &ShadowNames) -> Result<(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn insert_info(
     connection: &Connection,
-    info: &str,
+    table: &str,
     dimensions: usize,
     bit_width: usize,
-    generation: i64,
-    byte_len: i64,
-    row_count: usize,
-    delta_bytes: usize,
-    delta_operations: usize,
+    info: Info,
 ) -> Result<()> {
     let _rowid = PreserveLastInsertRowid {
         connection,
@@ -658,66 +699,35 @@ fn insert_info(
     };
     connection.execute(
         &format!(
-            "INSERT INTO {info}(id, format, dimensions, bit_width, generation, byte_len, \
+            "INSERT INTO {table}(id, format, dimensions, bit_width, generation, byte_len, \
              row_count, delta_bytes, delta_operations) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
         ),
         params![
             STORAGE_FORMAT,
             sql_integer(dimensions, "dimension")?,
             sql_integer(bit_width, "bit width")?,
-            generation,
-            byte_len,
-            sql_integer(row_count, "row count")?,
-            sql_integer(delta_bytes, "delta byte count")?,
-            sql_integer(delta_operations, "delta operation count")?,
+            info.generation,
+            info.stored_len()?,
+            sql_integer(info.row_count, "row count")?,
+            sql_integer(info.delta_bytes, "delta byte count")?,
+            sql_integer(info.delta_operations, "delta operation count")?,
         ],
     )?;
     Ok(())
 }
 
-fn record_compaction(
-    connection: &Connection,
-    info: &str,
-    generation: i64,
-    byte_len: usize,
-    row_count: usize,
-) -> Result<()> {
+fn update_info(connection: &Connection, table: &str, info: Info) -> Result<()> {
     let updated = connection.execute(
         &format!(
-            "UPDATE {info} SET generation=?1, byte_len=?2, row_count=?3, \
-             delta_bytes=0, delta_operations=0 WHERE id=1"
+            "UPDATE {table} SET generation=?1, byte_len=?2, row_count=?3, \
+             delta_bytes=?4, delta_operations=?5 WHERE id=1"
         ),
         params![
-            generation,
-            sql_integer(byte_len, "byte length")?,
-            sql_integer(row_count, "row count")?,
-        ],
-    )?;
-    if updated != 1 {
-        return Err(error("turbovec0 _info row is missing"));
-    }
-    Ok(())
-}
-
-fn record_delta(
-    connection: &Connection,
-    info: &str,
-    generation: i64,
-    row_count: usize,
-    delta_bytes: usize,
-    delta_operations: usize,
-) -> Result<()> {
-    let updated = connection.execute(
-        &format!(
-            "UPDATE {info} SET generation=?1, \
-             byte_len=CASE WHEN byte_len>=0 THEN -byte_len-1 ELSE byte_len END, \
-             row_count=?2, delta_bytes=?3, delta_operations=?4 WHERE id=1"
-        ),
-        params![
-            generation,
-            sql_integer(row_count, "row count")?,
-            sql_integer(delta_bytes, "delta byte count")?,
-            sql_integer(delta_operations, "delta operation count")?,
+            info.generation,
+            info.stored_len()?,
+            sql_integer(info.row_count, "row count")?,
+            sql_integer(info.delta_bytes, "delta byte count")?,
+            sql_integer(info.delta_operations, "delta operation count")?,
         ],
     )?;
     if updated != 1 {
@@ -740,24 +750,9 @@ fn net_rows(changes: &[Change]) -> isize {
         .sum()
 }
 
-/// Validate the stored geometry and report what the base image should contain.
-/// Returns the generation, the declared byte length, the chunk count, and
-/// whether delta batches are expected.
-///
-/// This runs before anything reads chunk contents: SQLite can report BLOB
-/// lengths without loading them into Rust buffers, so impossible metadata is
-/// rejected without ever sizing an allocation from it.
-fn validate_chunks(
-    connection: &Connection,
-    meta: &str,
-    chunks: &str,
-) -> Result<(i64, usize, i64, bool)> {
-    let (generation, stored_len): (i64, i64) = connection.query_row(
-        &format!("SELECT generation, byte_len FROM {meta} WHERE id=1"),
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let (expected_len, has_deltas) = decode_byte_len(stored_len)?;
+/// Check chunk sizes before allocating the buffer for the base image.
+/// SQLite can report BLOB lengths without loading the content into Rust.
+fn validate_chunks(connection: &Connection, chunks: &str, expected_len: usize) -> Result<i64> {
     let mut statement = connection.prepare(&format!(
         "SELECT chunk_id, length(data), typeof(data) FROM {chunks} \
          WHERE chunk_id>=0 ORDER BY chunk_id"
@@ -790,7 +785,7 @@ fn validate_chunks(
             "TurboVec chunks contain {actual_len} bytes; metadata declares {expected_len}"
         )));
     }
-    Ok((generation, expected_len, count, has_deltas))
+    Ok(count)
 }
 
 /// The committed base image as one byte stream, read a chunk at a time through
@@ -895,11 +890,8 @@ impl Read for ChunkReader<'_> {
 
 struct LoadedIndex {
     format: IndexFormat,
-    generation: i64,
+    info: Info,
     index: IdMapIndex,
-    base_bytes: usize,
-    delta_bytes: usize,
-    delta_operations: usize,
 }
 
 fn decode_delta(blob: &[u8], dimensions: usize) -> Result<Vec<Change>> {
@@ -1026,17 +1018,86 @@ fn delta_encoded_len(changes: &[Change], dimensions: usize) -> Result<usize> {
         .ok_or_else(|| sqlite_error(ffi::SQLITE_TOOBIG, "turbovec0 delta is too large"))
 }
 
+/// Read in generation order, starting at the base or at a warm copy.
+/// A gap immediately after a warm copy means a compaction may have
+/// intervened. In that case leave the copy behind and reload the base.
+fn replay_deltas(
+    connection: &Connection,
+    chunks: &str,
+    index: &mut IdMapIndex,
+    info: &mut Info,
+    from_base: bool,
+) -> Result<bool> {
+    let dimensions = index
+        .dim_opt()
+        .ok_or_else(|| error("persisted turbovec0 index has no dimensions"))?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT chunk_id, data FROM {chunks} WHERE chunk_id<?1 ORDER BY chunk_id DESC"
+    ))?;
+    let mut rows = statement.query([-info.generation])?;
+    let mut first = true;
+    while let Some(row) = rows.next()? {
+        let generation = row
+            .get::<_, i64>(0)?
+            .checked_neg()
+            .ok_or_else(|| error("invalid turbovec0 delta generation"))?;
+        if generation != info.generation + 1 {
+            if !first {
+                return Err(error("non-contiguous turbovec0 delta generations"));
+            }
+            if !from_base {
+                return Ok(false);
+            }
+        }
+        let blob = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|_| error("invalid turbovec0 delta storage type"))?;
+        let changes = decode_delta(blob, dimensions)?;
+        TurboVecTable::replay(index, &changes)?;
+        info.delta_bytes = info
+            .delta_bytes
+            .checked_add(blob.len())
+            .ok_or_else(|| error("oversized turbovec0 delta storage"))?;
+        info.delta_operations = info
+            .delta_operations
+            .checked_add(changes.len())
+            .ok_or_else(|| error("too many turbovec0 delta operations"))?;
+        info.generation = generation;
+        first = false;
+    }
+    info.row_count = index.len();
+    Ok(!first)
+}
+
 fn read_index(
     connection: &Connection,
     database: &str,
-    meta: &str,
-    chunks: &str,
-    chunks_table: &str,
+    names: &ShadowNames,
+    layout: Layout,
 ) -> Result<LoadedIndex> {
-    let (generation, base_bytes, chunk_count, expects_deltas) =
-        validate_chunks(connection, meta, chunks)?;
-    let mut reader =
-        ChunkReader::open(connection, database, chunks_table, chunk_count, base_bytes)?;
+    let meta = match layout {
+        Layout::Legacy => &names.meta,
+        Layout::Current => &names.info,
+    };
+    let (generation, stored_len, dimensions, bit_width): (i64, i64, u32, u32) = connection
+        .query_row(
+            &format!("SELECT generation, byte_len, dimensions, bit_width FROM {meta} WHERE id=1"),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    let (base_bytes, expects_deltas) = decode_byte_len(stored_len)?;
+    let chunk_count = validate_chunks(connection, &names.chunks, base_bytes)?;
+    if generation < 0 {
+        return Err(error("invalid turbovec0 generation"));
+    }
+    let mut reader = ChunkReader::open(
+        connection,
+        database,
+        &names.chunks_table,
+        chunk_count,
+        base_bytes,
+    )?;
     let format = reader.check_format()?;
     let mut index = IdMapIndex::load_from_reader(&mut reader)
         .map_err(|cause| error(format!("invalid chunked TurboVec index: {cause}")))?;
@@ -1047,61 +1108,32 @@ fn read_index(
         )));
     }
     drop(reader);
-    let dimensions = index
-        .dim_opt()
-        .ok_or_else(|| error("persisted turbovec0 index has no dimensions"))?;
-    let mut statement = connection.prepare(&format!(
-        "SELECT chunk_id, data, typeof(data) FROM {chunks} \
-         WHERE chunk_id<0 ORDER BY chunk_id DESC"
-    ))?;
-    let mut rows = statement.query([])?;
-    let mut previous_generation = None;
-    let mut delta_bytes = 0_usize;
-    let mut delta_operations = 0_usize;
-    while let Some(row) = rows.next()? {
-        let chunk_id: i64 = row.get(0)?;
-        let kind: String = row.get(2)?;
-        let delta_generation = chunk_id
-            .checked_neg()
-            .ok_or_else(|| error("invalid turbovec0 delta generation"))?;
-        if let Some(previous) = previous_generation
-            && delta_generation != previous + 1
-        {
-            return Err(error("non-contiguous turbovec0 delta generations"));
-        }
-        let blob = row.get_ref(1)?.as_blob()?;
-        if kind != "blob" {
-            return Err(error("invalid turbovec0 delta storage type"));
-        }
-        let changes = decode_delta(blob, dimensions)?;
-        TurboVecTable::replay(&mut index, &changes)?;
-        delta_bytes = delta_bytes
-            .checked_add(blob.len())
-            .ok_or_else(|| error("oversized turbovec0 delta storage"))?;
-        delta_operations = delta_operations
-            .checked_add(changes.len())
-            .ok_or_else(|| error("too many turbovec0 delta operations"))?;
-        previous_generation = Some(delta_generation);
-    }
-    match previous_generation {
-        Some(_) if !expects_deltas => {
-            return Err(error("unexpected turbovec0 delta storage"));
-        }
-        Some(latest_delta) if latest_delta != generation => {
+    validate_geometry(&index, dimensions as usize, bit_width as usize)?;
+    let mut info = Info {
+        generation: 0,
+        base_bytes,
+        row_count: index.len(),
+        delta_bytes: 0,
+        delta_operations: 0,
+    };
+    let found = replay_deltas(connection, &names.chunks, &mut index, &mut info, true)?;
+    match (found, expects_deltas) {
+        (false, true) => return Err(error("missing turbovec0 delta storage")),
+        (true, false) => return Err(error("unexpected turbovec0 delta storage")),
+        (true, true) if info.generation != generation => {
             return Err(error(
                 "latest turbovec0 delta generation disagrees with metadata",
             ));
         }
-        None if expects_deltas => return Err(error("missing turbovec0 delta storage")),
-        _ => {}
+        _ => info.generation = generation,
+    }
+    if layout == Layout::Current {
+        read_info(connection, &names.info)?.validate(&info)?;
     }
     Ok(LoadedIndex {
         format,
-        generation,
+        info,
         index,
-        base_bytes,
-        delta_bytes,
-        delta_operations,
     })
 }
 
@@ -1122,42 +1154,45 @@ pub(crate) fn table_info(connection: &Connection, qualified_table: &str) -> Resu
     }
 
     let schema = format!("{}.sqlite_schema", quote(database));
-    let create_sql: String = connection
-        .query_row(
-            &format!("SELECT sql FROM {schema} WHERE type='table' AND name=?1"),
-            [table],
-            |row| row.get(0),
-        )
-        .map_err(|_| error(format!("unknown SQLite table {qualified_table}")))?;
-    let normalized = create_sql.to_ascii_lowercase();
-    if !normalized.contains("using turbovec0") {
+    // A scalar SELECT without FROM need not start a read transaction.
+    // Keep the schema cursor open until the last chunk and counter have
+    // been checked, so a concurrent WAL commit cannot split the snapshot.
+    let mut statement = connection.prepare(&format!(
+        "SELECT sql FROM {schema} WHERE type='table' AND name=?1 COLLATE NOCASE"
+    ))?;
+    let mut rows = statement.query([table])?;
+    let create_sql: String = rows
+        .next()?
+        .ok_or_else(|| error(format!("unknown SQLite table {qualified_table}")))?
+        .get(0)?;
+    // SQLite preserves the original whitespace between USING and the module.
+    let words = create_sql.split_ascii_whitespace();
+    let is_turbovec = words.clone().zip(words.skip(1)).any(|(keyword, module)| {
+        keyword.eq_ignore_ascii_case("using")
+            && module.split('(').next().is_some_and(|name| {
+                name.trim_matches(['"', '\'', '`', '[', ']'])
+                    .eq_ignore_ascii_case("turbovec0")
+            })
+    });
+    if !is_turbovec {
         return Err(error(format!(
             "SQLite table {qualified_table} is not a turbovec0 virtual table"
         )));
     }
 
     let names = shadow_names(database, table);
-    let metadata = match detect_layout(connection, database, table)? {
-        Layout::Legacy => &names.meta,
-        Layout::Current => &names.info,
-    };
-    let loaded = read_index(
-        connection,
-        database,
-        metadata,
-        &names.chunks,
-        &names.chunks_table,
-    )?;
+    let layout = detect_layout(connection, database, table)?;
+    let loaded = read_index(connection, database, &names, layout)?;
     Ok(serde_json::json!({
         "table": qualified_table,
-        "generation": loaded.generation,
+        "generation": loaded.info.generation,
         "count": loaded.index.len(),
         "bit_width": loaded.index.bit_width(),
         "dimensions": loaded.index.dim_opt(),
-        "serialized_bytes": loaded.base_bytes + loaded.delta_bytes,
-        "base_bytes": loaded.base_bytes,
-        "delta_bytes": loaded.delta_bytes,
-        "delta_operations": loaded.delta_operations,
+        "serialized_bytes": loaded.info.base_bytes + loaded.info.delta_bytes,
+        "base_bytes": loaded.info.base_bytes,
+        "delta_bytes": loaded.info.delta_bytes,
+        "delta_operations": loaded.info.delta_operations,
         "format_version": loaded.format.version,
         "format_revision": loaded.format.revision,
     })
@@ -1358,18 +1393,12 @@ fn validate_geometry(index: &IdMapIndex, dimensions: usize, bit_width: usize) ->
 
 struct State {
     layout: Layout,
-    /// Generation of the committed storage this state describes.
-    generation: i64,
+    /// Committed counters, excluding any writes still in the change log.
+    info: Info,
     /// The warm index, or `None` until a search, a compaction, or a legacy
     /// layout needs it. When loaded it includes this transaction's changes.
     index: Option<IdMapIndex>,
     transaction: Option<TransactionState>,
-    dirty: bool,
-    base_bytes: usize,
-    delta_bytes: usize,
-    delta_operations: usize,
-    /// Rows in storage at `generation`, before this transaction's changes.
-    row_count: usize,
 }
 
 enum Change {
@@ -1389,11 +1418,7 @@ struct DestructiveCheckpoint {
 }
 
 struct TransactionState {
-    start_generation: i64,
-    start_base_bytes: usize,
-    start_delta_bytes: usize,
-    start_delta_operations: usize,
-    start_row_count: usize,
+    start: Info,
     changes: Vec<Change>,
     destructive_checkpoint: Option<DestructiveCheckpoint>,
     savepoints: Vec<(c_int, usize)>,
@@ -1404,13 +1429,23 @@ struct TransactionState {
 }
 
 impl TransactionState {
+    fn has_pending_changes(&self) -> bool {
+        self.synced_changes < self.changes.len()
+    }
+
+    // Only the initial run of appends to a small base can omit vectors.
+    // A delete or replacement ends that run and checkpoints it if nonempty.
+    // Looking at the first entry also works after savepoint truncation.
+    fn has_vectorless_prefix(&self) -> bool {
+        matches!(
+            self.changes.first(),
+            Some(Change::Insert { vector: None, .. })
+        )
+    }
+
     fn start(state: &State) -> Self {
         Self {
-            start_generation: state.generation,
-            start_base_bytes: state.base_bytes,
-            start_delta_bytes: state.delta_bytes,
-            start_delta_operations: state.delta_operations,
-            start_row_count: state.row_count,
+            start: state.info,
             changes: Vec::new(),
             destructive_checkpoint: None,
             savepoints: Vec::new(),
@@ -1453,27 +1488,19 @@ fn create_storage(
         &names.chunks_table,
         &index,
     )?;
-    insert_info(
-        connection,
-        &names.info,
-        dimensions,
-        bit_width,
-        0,
-        sql_integer(base_bytes, "byte length")?,
-        0,
-        0,
-        0,
-    )?;
-    Ok(State {
-        layout: Layout::Current,
+    let info = Info {
         generation: 0,
-        index: Some(index),
-        transaction: None,
-        dirty: false,
         base_bytes,
         delta_bytes: 0,
         delta_operations: 0,
         row_count: 0,
+    };
+    insert_info(connection, &names.info, dimensions, bit_width, info)?;
+    Ok(State {
+        layout: Layout::Current,
+        info,
+        index: Some(index),
+        transaction: None,
     })
 }
 
@@ -1488,17 +1515,7 @@ fn open_storage(
     let layout = detect_layout(connection, database, table)?;
     let metadata = match layout {
         Layout::Legacy => &names.meta,
-        Layout::Current => {
-            // Check the format alone first, so a later layout that changes
-            // other columns is still refused with this message.
-            let format: i64 = connection.query_row(
-                &format!("SELECT format FROM {} WHERE id=1", names.info),
-                [],
-                |row| row.get(0),
-            )?;
-            check_storage_format(format)?;
-            &names.info
-        }
+        Layout::Current => &names.info,
     };
     let stored: (i64, i64) = connection.query_row(
         &format!("SELECT dimensions, bit_width FROM {metadata} WHERE id=1"),
@@ -1518,36 +1535,20 @@ fn open_storage(
         let info = read_info(connection, &names.info)?;
         return Ok(State {
             layout,
-            generation: info.generation,
+            info,
             index: None,
             transaction: None,
-            dirty: false,
-            base_bytes: info.base_bytes,
-            delta_bytes: info.delta_bytes,
-            delta_operations: info.delta_operations,
-            row_count: info.row_count,
         });
     }
     // A legacy index has no rowid table, so the connection loads it now, as
     // every connection did before. Its first commit adds `_info` and `_ids`.
-    let loaded = read_index(
-        connection,
-        database,
-        &names.meta,
-        &names.chunks,
-        &names.chunks_table,
-    )?;
+    let loaded = read_index(connection, database, names, layout)?;
     validate_geometry(&loaded.index, dimensions, bit_width)?;
     Ok(State {
         layout,
-        generation: loaded.generation,
-        row_count: loaded.index.len(),
+        info: loaded.info,
         index: Some(loaded.index),
         transaction: None,
-        dirty: false,
-        base_bytes: loaded.base_bytes,
-        delta_bytes: loaded.delta_bytes,
-        delta_operations: loaded.delta_operations,
     })
 }
 
@@ -1556,7 +1557,7 @@ impl TurboVecTable {
         // SQLITE_VTAB_CONSTRAINT_SUPPORT is the only config option here with
         // a variadic third argument. Rusqlite 0.40's convenience method omits
         // it, so call the host API-table function directly.
-        let pointer = *VTAB_CONFIG.get().ok_or_else(|| {
+        let callback = VTAB_CONFIG.get().ok_or_else(|| {
             // Naming the missing callback described the symptom. The cause is
             // almost always a host older than the callbacks this module needs,
             // which a static build inherits from whatever libsqlite3 it linked
@@ -1578,7 +1579,6 @@ impl TurboVecTable {
                 ),
             }
         })?;
-        let callback: VtabConfigCallback = unsafe { std::mem::transmute(pointer) };
         let result =
             unsafe { callback(db.handle(), ffi::SQLITE_VTAB_CONSTRAINT_SUPPORT, 1 as c_int) };
         if result != ffi::SQLITE_OK {
@@ -1625,13 +1625,6 @@ impl TurboVecTable {
         })
     }
 
-    fn metadata_table(&self, layout: Layout) -> &str {
-        match layout {
-            Layout::Legacy => &self.names.meta,
-            Layout::Current => &self.names.info,
-        }
-    }
-
     /// Bring the state up to committed storage. Inside a transaction this
     /// connection holds the write lock, so its state is already current.
     fn refresh(&self, state: &mut State) -> Result<()> {
@@ -1656,115 +1649,49 @@ impl TurboVecTable {
                 state.index = None;
                 return self.refresh(state);
             };
-            if state.index.is_some() && generation == state.generation {
-                return Ok(());
+            if state.index.is_some() && generation != state.info.generation {
+                self.catch_up(&connection, state, generation)?;
             }
-            if state.index.is_some() && self.catch_up(&connection, state, generation)? {
-                state.row_count = state.index.as_ref().map_or(0, IdMapIndex::len);
-                return Ok(());
-            }
-            state.index = None;
             self.ensure_loaded(state)?;
             return Ok(());
         }
         let info = read_info(&connection, &self.names.info)?;
+        if state.index.is_some() && info.generation != state.info.generation {
+            self.catch_up(&connection, state, info.generation)?;
+        }
         if state.index.is_some()
-            && info.generation != state.generation
-            && !self.catch_up(&connection, state, info.generation)?
+            && let Err(cause) = info.validate(&state.info)
         {
             state.index = None;
+            return Err(cause);
         }
-        state.generation = info.generation;
-        state.base_bytes = info.base_bytes;
-        state.delta_bytes = info.delta_bytes;
-        state.delta_operations = info.delta_operations;
-        state.row_count = info.row_count;
+        state.info = info;
         Ok(())
     }
 
-    /// Bring a warm copy forward by replaying only the delta batches other
-    /// connections committed since its generation, instead of rebuilding the
-    /// whole index. This is the difference between a read after a concurrent
-    /// one-row commit costing O(index) and costing O(that commit).
-    ///
-    /// The base image is provably unchanged whenever the oldest surviving
-    /// delta is no newer than this copy's generation: compaction rewrites the
-    /// base and deletes every delta in the same statement, so a delta older
-    /// than us could not have survived one. Everything else — a compaction, a
-    /// gap in the chain, a generation that does not land exactly on the
-    /// persisted one — returns `false`, and the caller drops the copy.
+    /// A compaction consumes a generation and removes every earlier delta.
+    /// A continuous suffix starting at our generation + 1 therefore proves
+    /// that the base has not changed, even on the first delta after compaction.
     fn catch_up(
         &self,
         connection: &Connection,
         state: &mut State,
         persisted_generation: i64,
-    ) -> Result<bool> {
-        if persisted_generation <= state.generation {
-            return Ok(false);
-        }
-        // Deltas live at chunk_id = -generation, so the greatest negative
-        // chunk_id is the oldest surviving batch.
-        let oldest: Option<i64> = connection.query_row(
-            &format!(
-                "SELECT max(chunk_id) FROM {} WHERE chunk_id<0",
-                self.names.chunks
-            ),
-            [],
-            |row| row.get(0),
-        )?;
-        let Some(oldest) = oldest.and_then(|chunk_id| chunk_id.checked_neg()) else {
-            return Ok(false);
-        };
-        if oldest > state.generation {
-            return Ok(false);
-        }
-        let mut statement = connection.prepare(&format!(
-            "SELECT chunk_id, data, typeof(data) FROM {} \
-             WHERE chunk_id<0 AND chunk_id<?1 ORDER BY chunk_id DESC",
-            self.names.chunks
-        ))?;
-        let mut rows = statement.query([-state.generation])?;
-        // Replay applies to the warm copy itself, so a failure or a declined
-        // chain part-way through leaves it between generations. Take it out
-        // of the state for the walk and put it back only after a complete,
-        // contiguous catch-up; otherwise the next use reloads it.
+    ) -> Result<()> {
+        // Reinstall only a complete replay. An error or compaction must
+        // never leave a partially advanced index in the cache.
         let Some(mut index) = state.index.take() else {
-            return Ok(false);
+            return Ok(());
         };
-        let mut generation = state.generation;
-        let mut delta_bytes = state.delta_bytes;
-        let mut delta_operations = state.delta_operations;
-        while let Some(row) = rows.next()? {
-            let chunk_id: i64 = row.get(0)?;
-            let kind: String = row.get(2)?;
-            if kind != "blob" {
-                return Err(error("invalid turbovec0 delta storage type"));
-            }
-            let delta_generation = chunk_id
-                .checked_neg()
-                .ok_or_else(|| error("invalid turbovec0 delta generation"))?;
-            if delta_generation != generation + 1 {
-                return Ok(false);
-            }
-            let blob = row.get_ref(1)?.as_blob()?;
-            let changes = decode_delta(blob, self.dimensions)?;
-            Self::replay(&mut index, &changes)?;
-            delta_bytes = delta_bytes
-                .checked_add(blob.len())
-                .ok_or_else(|| error("oversized turbovec0 delta storage"))?;
-            delta_operations = delta_operations
-                .checked_add(changes.len())
-                .ok_or_else(|| error("too many turbovec0 delta operations"))?;
-            generation = delta_generation;
+        let mut info = state.info;
+        if persisted_generation > info.generation
+            && replay_deltas(connection, &self.names.chunks, &mut index, &mut info, false)?
+            && info.generation == persisted_generation
+        {
+            state.index = Some(index);
+            state.info = info;
         }
-        if generation != persisted_generation {
-            return Ok(false);
-        }
-        state.index = Some(index);
-        state.generation = generation;
-        state.delta_bytes = delta_bytes;
-        state.delta_operations = delta_operations;
-        Ok(true)
+        Ok(())
     }
 
     /// The warm index, loaded from storage first if this connection has not
@@ -1773,34 +1700,13 @@ impl TurboVecTable {
     fn ensure_loaded<'a>(&self, state: &'a mut State) -> Result<&'a mut IdMapIndex> {
         if state.index.is_none() {
             let connection = connection(self.db)?;
-            let loaded = read_index(
-                &connection,
-                &self.database,
-                self.metadata_table(state.layout),
-                &self.names.chunks,
-                &self.names.chunks_table,
-            )?;
+            let loaded = read_index(&connection, &self.database, &self.names, state.layout)?;
             validate_geometry(&loaded.index, self.dimensions, self.bit_width)?;
-            // Inside a transaction storage cannot move under this connection.
-            // Outside one, a current layout's refresh() read `_info` in this
-            // same statement. Only a legacy refresh adopts what it finds.
-            let adopts_generation = state.transaction.is_none() && state.layout == Layout::Legacy;
-            if !adopts_generation && loaded.generation != state.generation {
-                return Err(error("turbovec0 storage changed while loading its index"));
+            if state.transaction.is_some() || state.layout == Layout::Current {
+                state.info.validate(&loaded.info)?;
             }
+            state.info = loaded.info;
             let mut index = loaded.index;
-            if state.layout == Layout::Current && index.len() != state.row_count {
-                return Err(error(format!(
-                    "turbovec0 index holds {} rows; _info records {}",
-                    index.len(),
-                    state.row_count
-                )));
-            }
-            state.generation = loaded.generation;
-            state.row_count = index.len();
-            state.base_bytes = loaded.base_bytes;
-            state.delta_bytes = loaded.delta_bytes;
-            state.delta_operations = loaded.delta_operations;
             if let Some(transaction) = state.transaction.as_ref() {
                 Self::replay(
                     &mut index,
@@ -1816,7 +1722,7 @@ impl TurboVecTable {
     /// no `_ids` to check rowids against, and every commit rewrites a base
     /// under 1 MiB anyway.
     fn prepare_write(&self, state: &mut State) -> Result<()> {
-        if state.layout == Layout::Legacy || state.base_bytes < MIN_DELTA_BASE_BYTES {
+        if state.layout == Layout::Legacy || state.info.base_bytes < MIN_DELTA_BASE_BYTES {
             self.ensure_loaded(state)?;
         }
         Ok(())
@@ -1829,22 +1735,13 @@ impl TurboVecTable {
     /// that commit already holds.
     fn upgrade_storage(&self, connection: &Connection, state: &mut State) -> Result<()> {
         self.ensure_loaded(state)?;
-        let byte_len: i64 = connection.query_row(
-            &format!("SELECT byte_len FROM {} WHERE id=1", self.names.meta),
-            [],
-            |row| row.get(0),
-        )?;
         create_info_and_ids(connection, &self.names)?;
         insert_info(
             connection,
             &self.names.info,
             self.dimensions,
             self.bit_width,
-            state.generation,
-            byte_len,
-            state.row_count,
-            state.delta_bytes,
-            state.delta_operations,
+            state.info,
         )?;
         let mut ids: Vec<u64> = state
             .index
@@ -1950,21 +1847,27 @@ impl TurboVecTable {
         ))
     }
 
+    // xShadowName knows all possible suffixes, but only the active layout
+    // establishes ownership. A current table may have an unrelated <name>_meta.
+    fn owned_shadows(&self, connection: &Connection) -> Result<&'static [&'static str]> {
+        Ok(
+            match detect_layout(connection, &self.database, &self.table)? {
+                Layout::Legacy => LEGACY_SHADOWS,
+                Layout::Current => CURRENT_SHADOWS,
+            },
+        )
+    }
+
     fn rename(&mut self, new_name: &str) -> Result<()> {
         let connection = connection(self.db)?;
-        let mut statements = String::new();
-        for suffix in SHADOW_SUFFIXES {
-            let old = format!("{}_{suffix}", self.table);
-            if table_exists(&connection, &self.database, &old)? {
-                statements.push_str(&format!(
-                    "ALTER TABLE {}.{} RENAME TO {};",
-                    quote(&self.database),
-                    quote(&old),
-                    quote(&format!("{new_name}_{suffix}")),
-                ));
-            }
+        for suffix in self.owned_shadows(&connection)? {
+            connection.execute_batch(&format!(
+                "ALTER TABLE {}.{} RENAME TO {};",
+                quote(&self.database),
+                quote(&format!("{}_{suffix}", self.table)),
+                quote(&format!("{new_name}_{suffix}")),
+            ))?;
         }
-        connection.execute_batch(&statements)?;
         self.table = new_name.to_owned();
         self.names = shadow_names(&self.database, new_name);
         Ok(())
@@ -1973,49 +1876,16 @@ impl TurboVecTable {
     fn integrity(&self) -> Result<()> {
         let connection = connection(self.db)?;
         let layout = detect_layout(&connection, &self.database, &self.table)?;
-        let metadata = self.metadata_table(layout);
-        let loaded = read_index(
-            &connection,
-            &self.database,
-            metadata,
-            &self.names.chunks,
-            &self.names.chunks_table,
-        )?;
-        let (dimensions, bit_width): (i64, i64) = connection.query_row(
-            &format!("SELECT dimensions, bit_width FROM {metadata} WHERE id=1"),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let dimensions = usize::try_from(dimensions)
-            .map_err(|_| error("invalid dimension in turbovec0 metadata"))?;
-        let bit_width = usize::try_from(bit_width)
-            .map_err(|_| error("invalid bit width in turbovec0 metadata"))?;
-        validate_geometry(&loaded.index, dimensions, bit_width)?;
+        let loaded = read_index(&connection, &self.database, &self.names, layout)?;
+        validate_geometry(&loaded.index, self.dimensions, self.bit_width)?;
         if layout == Layout::Legacy {
             return Ok(());
-        }
-
-        let info = read_info(&connection, &self.names.info)?;
-        for (label, recorded, stored) in [
-            ("row count", info.row_count, loaded.index.len()),
-            ("delta byte count", info.delta_bytes, loaded.delta_bytes),
-            (
-                "delta operation count",
-                info.delta_operations,
-                loaded.delta_operations,
-            ),
-        ] {
-            if recorded != stored {
-                return Err(error(format!(
-                    "_info records {label} {recorded}; storage holds {stored}"
-                )));
-            }
         }
 
         // `_ids` changes with each statement but the chunks only at commit.
         // Apply this connection's unwritten changes, so a check inside a
         // write transaction compares like with like.
-        let mut expected: std::collections::HashSet<u64> = loaded.index.iter_ids().collect();
+        let mut expected: HashSet<u64> = loaded.index.iter_ids().collect();
         {
             let state = self
                 .state
@@ -2069,11 +1939,7 @@ impl TurboVecTable {
         // only fallback is a transaction that bulk-inserted without retaining
         // vectors before its first destructive change.
         let needs_checkpoint = state.transaction.as_ref().is_some_and(|transaction| {
-            transaction.destructive_checkpoint.is_none()
-                && transaction
-                    .changes
-                    .iter()
-                    .any(|change| matches!(change, Change::Insert { vector: None, .. }))
+            transaction.destructive_checkpoint.is_none() && transaction.has_vectorless_prefix()
         });
         let Some(index) = state.index.as_ref().filter(|_| needs_checkpoint) else {
             return;
@@ -2137,16 +2003,22 @@ impl TurboVecTable {
     /// Return the in-memory state to an earlier point in the change list.
     /// SQLite rolls `_ids` back itself.
     fn restore_to(&self, state: &mut State, change_index: usize) -> Result<()> {
-        let mut transaction = state
+        let transaction = state
             .transaction
-            .take()
+            .as_mut()
             .ok_or_else(|| error("turbovec0 has no active transaction"))?;
-        if change_index > transaction.changes.len() {
-            state.transaction = Some(transaction);
-            return Err(error("invalid turbovec0 savepoint change index"));
+        let tail = transaction
+            .changes
+            .get(change_index..)
+            .ok_or_else(|| error("invalid turbovec0 savepoint change index"))?;
+        if tail.is_empty() {
+            return Ok(());
+        }
+        if transaction.synced_changes != 0 {
+            return Err(error("cannot roll back a turbovec0 savepoint after xSync"));
         }
 
-        if let Some(checkpoint) = transaction.destructive_checkpoint.take() {
+        if let Some(checkpoint) = transaction.destructive_checkpoint.as_ref() {
             let mut index = IdMapIndex::from_bytes(&checkpoint.payload)
                 .map_err(|cause| error(format!("cannot restore turbovec0 checkpoint: {cause}")))?;
             if change_index < checkpoint.change_index {
@@ -2154,16 +2026,15 @@ impl TurboVecTable {
                     &mut index,
                     &transaction.changes[change_index..checkpoint.change_index],
                 )?;
+                transaction.destructive_checkpoint = None;
             } else {
                 Self::replay(
                     &mut index,
                     &transaction.changes[checkpoint.change_index..change_index],
                 )?;
-                transaction.destructive_checkpoint = Some(checkpoint);
             }
             state.index = Some(index);
         } else {
-            let tail = &transaction.changes[change_index..];
             let tail_is_append_only = tail.iter().all(|change| {
                 matches!(
                     change,
@@ -2175,12 +2046,7 @@ impl TurboVecTable {
             });
             match state.index.as_mut() {
                 Some(index) if tail_is_append_only => Self::undo_insert_prefix(index, tail)?,
-                _ if tail.is_empty() => {}
                 _ => {
-                    if transaction.synced_changes != 0 {
-                        state.transaction = Some(transaction);
-                        return Err(error("cannot roll back a turbovec0 savepoint after xSync"));
-                    }
                     // Drop the copy, if any. The next use rebuilds it from
                     // committed storage and the retained prefix.
                     state.index = None;
@@ -2188,9 +2054,6 @@ impl TurboVecTable {
             }
         }
         transaction.changes.truncate(change_index);
-        transaction.synced_changes = transaction.synced_changes.min(change_index);
-        state.dirty = !transaction.changes.is_empty();
-        state.transaction = Some(transaction);
         Ok(())
     }
 
@@ -2203,11 +2066,12 @@ impl TurboVecTable {
             .ok()
             .and_then(|state| match (&state.index, state.layout) {
                 (Some(index), _) => Some(index.len()),
-                (None, Layout::Current) => Some(state.row_count),
+                (None, Layout::Current) => Some(state.info.row_count),
                 (None, Layout::Legacy) => None,
             })
             .and_then(|rows| i64::try_from(rows).ok())
             .unwrap_or(DEFAULT_ESTIMATED_ROWS)
+            .max(1)
     }
 
     fn savepoint(&mut self, id: c_int) -> Result<()> {
@@ -2243,22 +2107,18 @@ impl TurboVecTable {
             .state
             .lock()
             .map_err(|_| error("turbovec0 state lock is poisoned"))?;
-        // A SAVEPOINT that opens the transaction has no xSavepoint callback.
-        // SQLite rolls it back with -1, meaning the transaction's beginning,
-        // while keeping the transaction open for more writes or rollbacks.
-        let change_index = if id == -1 {
-            0
-        } else {
-            state
-                .transaction
-                .as_ref()
-                .ok_or_else(|| error("turbovec0 has no active transaction"))?
-                .savepoints
-                .iter()
-                .rev()
-                .find(|(existing, _)| *existing == id)
-                .map(|(_, change_index)| *change_index)
-                .ok_or_else(|| error(format!("unknown turbovec0 savepoint {id}")))?
+        // When the first write follows several SAVEPOINTs, SQLite tells us
+        // only about the innermost one. Earlier levels (including -1 for a
+        // transaction opened by SAVEPOINT) all predate our first change.
+        let savepoints = &state
+            .transaction
+            .as_ref()
+            .ok_or_else(|| error("turbovec0 has no active transaction"))?
+            .savepoints;
+        let change_index = match savepoints.iter().rev().find(|(level, _)| *level <= id) {
+            None => 0,
+            Some((level, position)) if *level == id => *position,
+            Some(_) => return Err(error(format!("unknown turbovec0 savepoint {id}"))),
         };
         self.restore_to(&mut state, change_index)?;
         state
@@ -2291,33 +2151,40 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
 
     fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
         let mut rowid = None;
-        let mut rowid_is_in = false;
+        let mut rowid_lists = Vec::new();
         let mut query = None;
         let mut unusable_query = false;
+        let mut unusable_k = false;
         let mut k = None;
         let mut limit = None;
         let mut offset = None;
+        let mut residual_filter = false;
         for (index, constraint) in info.constraints().enumerate() {
             if !constraint.is_usable() {
-                if constraint.column() == COL_EMBEDDING
-                    && constraint.operator() == IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_MATCH
-                {
-                    unusable_query = true;
+                match (constraint.column(), constraint.operator()) {
+                    (COL_EMBEDDING, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_MATCH) => {
+                        unusable_query = true;
+                    }
+                    (COL_K, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ) => unusable_k = true,
+                    _ => {}
                 }
                 continue;
             }
             match (constraint.column(), constraint.operator()) {
                 (-1, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ) => {
-                    rowid = Some(index);
-                    rowid_is_in = vtab_in(current_index_info()?, index, -1)?;
+                    if vtab_in(current_index_info()?, index, -1)? {
+                        rowid_lists.push(index);
+                    } else {
+                        residual_filter |= rowid.replace(index).is_some();
+                    }
                 }
                 (COL_EMBEDDING, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_MATCH) => {
-                    query = Some(index)
+                    residual_filter |= query.replace(index).is_some();
                 }
                 (COL_K, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ) => k = Some(index),
                 (_, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_LIMIT) => limit = Some(index),
                 (_, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_OFFSET) => offset = Some(index),
-                _ => {}
+                _ => residual_filter = true,
             }
         }
 
@@ -2328,43 +2195,50 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
                 .is_some_and(|order| order.column() == COL_SCORE && order.is_order_by_desc());
 
         if let Some(query) = query {
-            if k.is_none() && limit.is_none() {
+            // A joined table can supply k just as it can supply MATCH. Let
+            // SQLite try the loop order that brings that table into scope.
+            if k.is_none() && unusable_k {
+                return Ok(false);
+            }
+            // Older SQLite releases can offer LIMIT even if SQLite must
+            // still evaluate e.g. rowid != ? after our search. Using LIMIT
+            // as k then silently drops eligible neighbors.
+            if k.is_none() && residual_filter {
+                return Err(error(
+                    "turbovec0 MATCH with extra filters requires an explicit k or a rowid IN subquery",
+                ));
+            }
+            // With explicit k, a scalar equality can be the join condition
+            // v.rowid = docs.id. Ranking each outer id in isolation returns
+            // more than k rows and makes results depend on join order.
+            // Leave scalar predicates to SQLite and only prefilter IN sets.
+            if k.is_some() {
+                rowid = None;
+            }
+            let Some(count) = k.or(limit) else {
                 return Err(error(
                     "turbovec0 MATCH requires a single-table scan with ORDER BY score DESC LIMIT n \
                      (or hidden k=n); bind the query or use a scalar subquery before joining",
                 ));
-            }
-            // LIMIT defines the TurboVec candidate count only for nearest-first
-            // ordering. Otherwise fetching LIMIT winners and letting SQLite
-            // reorder that subset would produce a plausible but incorrect
-            // global result.
-            if limit.is_some() && !ordered_by_score_desc {
+            };
+            // An explicit k defines the entire candidate set. SQLite may
+            // sort and paginate that set in any order. Only a bare LIMIT
+            // defines the search itself and requires nearest-first ordering.
+            if k.is_none() && !ordered_by_score_desc {
                 return Err(error(
                     "turbovec0 LIMIT requires ORDER BY the unmodified score column DESC",
                 ));
             }
-            let mut query_usage = info.constraint_usage(query);
-            query_usage.set_argv_index(1);
-            query_usage.set_omit(true);
-            let mut argument = 2;
+            for (argument, constraint) in [(1, query), (2, count)] {
+                let mut usage = info.constraint_usage(constraint);
+                usage.set_argv_index(argument);
+                usage.set_omit(true);
+            }
+            let mut argument = 3;
             let mut plan = PLAN_KNN;
-            if let Some(k) = k {
-                let mut usage = info.constraint_usage(k);
-                usage.set_argv_index(argument);
-                usage.set_omit(true);
-                argument += 1;
+            if k.is_some() {
                 plan |= PLAN_HAS_K;
-            }
-            if let Some(limit) = limit {
-                let mut usage = info.constraint_usage(limit);
-                usage.set_argv_index(argument);
-                usage.set_omit(true);
-                argument += 1;
-                plan |= PLAN_HAS_LIMIT;
-            }
-            if limit.is_some()
-                && let Some(offset) = offset
-            {
+            } else if let Some(offset) = offset {
                 let mut usage = info.constraint_usage(offset);
                 usage.set_argv_index(argument);
                 // SQLite still applies OFFSET after the module produces
@@ -2373,21 +2247,29 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
                 argument += 1;
                 plan |= PLAN_HAS_OFFSET;
             }
+            // The optional point lookup comes first, followed by every IN
+            // list. Intersect them before ranking so predicate order cannot
+            // change which rows qualify for the top k.
+            let filtered = rowid.is_some() || !rowid_lists.is_empty();
             if let Some(rowid) = rowid {
-                if rowid_is_in && !vtab_in(current_index_info()?, rowid, 1)? {
-                    return Ok(false);
-                }
                 let mut usage = info.constraint_usage(rowid);
                 usage.set_argv_index(argument);
                 usage.set_omit(true);
-                plan |= PLAN_HAS_ROWID_FILTER;
-                if rowid_is_in {
-                    plan |= PLAN_ROWID_FILTER_IN;
+                argument += 1;
+                plan |= PLAN_HAS_ROWID_EQ;
+            }
+            for list in rowid_lists {
+                if !vtab_in(current_index_info()?, list, 1)? {
+                    return Ok(false);
                 }
+                let mut usage = info.constraint_usage(list);
+                usage.set_argv_index(argument);
+                usage.set_omit(true);
+                argument += 1;
             }
             info.set_order_by_consumed(ordered_by_score_desc);
             info.set_idx_num(plan);
-            info.set_idx_str(if rowid.is_some() {
+            info.set_idx_str(if filtered {
                 "knn+rowid-allowlist"
             } else {
                 "knn"
@@ -2398,19 +2280,12 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
             // planner size joins around this table as if it returned millions.
             let rows = self.estimated_rows();
             info.set_estimated_cost(rows as f64);
-            info.set_estimated_rows(planned_k(k, limit).map_or(DEFAULT_KNN_ROWS, |k| k.min(rows)));
+            let estimate = rhs_integer(current_index_info()?, count).unwrap_or(DEFAULT_KNN_ROWS);
+            info.set_estimated_rows(estimate.min(rows));
         } else if unusable_query {
-            // Decline this plan rather than failing the statement. SQLite
-            // explores join orders in turn and offers the MATCH as unusable in
-            // the ones where the query vector is not yet in scope; an error
-            // here killed statements whose *other* orders were perfectly
-            // serviceable, which is what blocked `q JOIN v ON v.embedding
-            // MATCH q.embedding AND v.k=n`. Returning false lets SQLite try
-            // the order that works. When no order works it reports "no query
-            // solution" instead of the tailored message, which is the whole
-            // cost of this.
+            // Another join order can supply the query vector.
             return Ok(false);
-        } else if let Some(rowid) = rowid {
+        } else if let Some(rowid) = rowid.or_else(|| rowid_lists.first().copied()) {
             let mut usage = info.constraint_usage(rowid);
             usage.set_argv_index(1);
             usage.set_omit(true);
@@ -2451,11 +2326,14 @@ impl CreateVTab<'_> for TurboVecTable {
 
     fn destroy(&self) -> Result<()> {
         let connection = connection(self.db)?;
-        connection.execute_batch(&format!(
-            "DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}; \
-             DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {}",
-            self.names.chunks, self.names.ids, self.names.info, self.names.meta
-        ))
+        for suffix in self.owned_shadows(&connection)? {
+            connection.execute_batch(&format!(
+                "DROP TABLE {}.{};",
+                quote(&self.database),
+                quote(&format!("{}_{suffix}", self.table)),
+            ))?;
+        }
+        Ok(())
     }
 }
 
@@ -2498,7 +2376,6 @@ impl UpdateVTab<'_> for TurboVecTable {
         Self::ensure_transaction(state)
             .changes
             .push(Change::Delete { id });
-        state.dirty = true;
         Ok(())
     }
 
@@ -2561,16 +2438,11 @@ impl UpdateVTab<'_> for TurboVecTable {
             // After the first delete or replacement every insert keeps its
             // vector. Vector-less inserts then all precede the destructive
             // checkpoint, so a rollback past it only has appends to undo.
-            state.base_bytes >= MIN_DELTA_BASE_BYTES
+            state.info.base_bytes >= MIN_DELTA_BASE_BYTES
                 || exists
                 || state.transaction.as_ref().is_some_and(|transaction| {
                     transaction.destructive_checkpoint.is_some()
-                        || transaction.changes.iter().any(|change| {
-                            matches!(
-                                change,
-                                Change::Delete { .. } | Change::Insert { replaces: true, .. }
-                            )
-                        })
+                        || (!transaction.changes.is_empty() && !transaction.has_vectorless_prefix())
                 })
         } else {
             // The commit's delta needs the vector, and so does any later
@@ -2584,7 +2456,6 @@ impl UpdateVTab<'_> for TurboVecTable {
                 vector: retain_vector.then_some(vector),
                 replaces: exists,
             });
-        state.dirty = true;
         Ok(rowid)
     }
 
@@ -2656,21 +2527,20 @@ impl TransactionVTab<'_> for TurboVecTable {
             .lock()
             .map_err(|_| error("turbovec0 state lock is poisoned"))?;
         let state = &mut *guard;
-        if !state.dirty {
+        let Some(transaction) = state
+            .transaction
+            .as_ref()
+            .filter(|tx| tx.has_pending_changes())
+        else {
             return Ok(());
-        }
+        };
+        let synced_changes = transaction.synced_changes;
+        let change_count = transaction.changes.len();
         let generation = state
+            .info
             .generation
             .checked_add(1)
             .ok_or_else(|| error("turbovec0 generation overflow"))?;
-        let (synced_changes, change_count) = state
-            .transaction
-            .as_ref()
-            .map(|transaction| (transaction.synced_changes, transaction.changes.len()))
-            .ok_or_else(|| error("dirty turbovec0 state has no transaction"))?;
-        if synced_changes >= change_count {
-            return Err(error("dirty turbovec0 state has no unsynced changes"));
-        }
         let connection = connection(self.db)?;
         if state.layout == Layout::Legacy {
             self.upgrade_storage(&connection, state)?;
@@ -2681,6 +2551,7 @@ impl TransactionVTab<'_> for TurboVecTable {
             .expect("transaction checked above")
             .changes[synced_changes..];
         let row_count = state
+            .info
             .row_count
             .checked_add_signed(net_rows(pending))
             .ok_or_else(|| error("turbovec0 row count is out of range"))?;
@@ -2694,10 +2565,12 @@ impl TransactionVTab<'_> for TurboVecTable {
         }
         let delta_len = delta_encoded_len(pending, self.dimensions)?;
         let next_delta_bytes = state
+            .info
             .delta_bytes
             .checked_add(delta_len)
             .ok_or_else(|| sqlite_error(ffi::SQLITE_TOOBIG, "turbovec0 delta is too large"))?;
         let next_delta_operations = state
+            .info
             .delta_operations
             .checked_add(pending.len())
             .ok_or_else(|| error("too many turbovec0 delta operations"))?;
@@ -2708,55 +2581,43 @@ impl TransactionVTab<'_> for TurboVecTable {
         // thousand rows sit as raw f32 deltas several times larger than the
         // 4-bit base they describe, and every cold open replayed them. Capping
         // the budget at the base keeps deltas from outgrowing what they defer.
-        let byte_limit = (state.base_bytes / 4)
+        let byte_limit = (state.info.base_bytes / 4)
             .max(MIN_COMPACTION_DELTA_BYTES)
-            .min(state.base_bytes.max(MIN_DELTA_BASE_BYTES));
+            .min(state.info.base_bytes.max(MIN_DELTA_BASE_BYTES));
         let operation_limit = (row_count / 4).max(10_000);
-        let compact = state.base_bytes < MIN_DELTA_BASE_BYTES
+        let compact = state.info.base_bytes < MIN_DELTA_BASE_BYTES
             || next_delta_bytes >= byte_limit
             || next_delta_operations >= operation_limit;
+        let mut next = Info {
+            generation,
+            row_count,
+            base_bytes: state.info.base_bytes,
+            delta_bytes: next_delta_bytes,
+            delta_operations: next_delta_operations,
+        };
         if compact {
             // The only commit that needs the compressed codes.
             let index = self.ensure_loaded(state)?;
-            let byte_len = write_index(
+            next.base_bytes = write_index(
                 &connection,
                 &self.database,
                 &self.names.chunks,
                 &self.names.chunks_table,
                 index,
             )?;
-            record_compaction(
-                &connection,
-                &self.names.info,
-                generation,
-                byte_len,
-                row_count,
-            )?;
-            state.base_bytes = byte_len;
-            state.delta_bytes = 0;
-            state.delta_operations = 0;
+            next.delta_bytes = 0;
+            next.delta_operations = 0;
         } else {
             let blob = encode_delta(pending, self.dimensions)?;
             write_delta(&connection, &self.names.chunks, generation, &blob)?;
-            record_delta(
-                &connection,
-                &self.names.info,
-                generation,
-                row_count,
-                next_delta_bytes,
-                next_delta_operations,
-            )?;
-            state.delta_bytes = next_delta_bytes;
-            state.delta_operations = next_delta_operations;
         }
+        update_info(&connection, &self.names.info, next)?;
+        state.info = next;
         state
             .transaction
             .as_mut()
             .expect("transaction checked above")
             .synced_changes = change_count;
-        state.generation = generation;
-        state.row_count = row_count;
-        state.dirty = false;
         Ok(())
     }
 
@@ -2765,11 +2626,14 @@ impl TransactionVTab<'_> for TurboVecTable {
             .state
             .lock()
             .map_err(|_| error("turbovec0 state lock is poisoned"))?;
-        if state.dirty {
+        if state
+            .transaction
+            .as_ref()
+            .is_some_and(TransactionState::has_pending_changes)
+        {
             return Err(error("turbovec0 commit reached before xSync"));
         }
         state.transaction = None;
-        state.dirty = false;
         Ok(())
     }
 
@@ -2778,15 +2642,10 @@ impl TransactionVTab<'_> for TurboVecTable {
             .state
             .lock()
             .map_err(|_| error("turbovec0 state lock is poisoned"))?;
-        state.dirty = false;
         let Some(transaction) = state.transaction.take() else {
             return Ok(());
         };
-        state.generation = transaction.start_generation;
-        state.base_bytes = transaction.start_base_bytes;
-        state.delta_bytes = transaction.start_delta_bytes;
-        state.delta_operations = transaction.start_delta_operations;
-        state.row_count = transaction.start_row_count;
+        state.info = transaction.start;
         if transaction.upgraded {
             state.layout = Layout::Legacy;
         }
@@ -2802,7 +2661,9 @@ impl TransactionVTab<'_> for TurboVecTable {
 #[repr(C)]
 struct TurboVecCursor<'vtab> {
     base: ffi::sqlite3_vtab_cursor,
-    rows: Vec<(u64, Option<f32>)>,
+    ids: Vec<u64>,
+    scores: Vec<f32>,
+    k: Option<i64>,
     position: usize,
     phantom: PhantomData<&'vtab TurboVecTable>,
 }
@@ -2810,7 +2671,9 @@ struct TurboVecCursor<'vtab> {
 unsafe impl VTabCursor for TurboVecCursor<'_> {
     fn filter(&mut self, plan: c_int, _idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
         self.position = 0;
-        self.rows.clear();
+        self.ids.clear();
+        self.scores.clear();
+        self.k = None;
         let table_pointer = self.base.pVtab.cast::<TurboVecTable>();
         // SAFETY: SQLite sets pVtab before xFilter and keeps the virtual table
         // alive until every cursor is closed.
@@ -2821,25 +2684,21 @@ unsafe impl VTabCursor for TurboVecCursor<'_> {
             .map_err(|_| error("turbovec0 state lock is poisoned"))?;
         table.refresh(&mut state)?;
 
-        let rows = match plan & PLAN_KIND_MASK {
-            PLAN_FULL_SCAN => table
-                .rowids(&mut state)?
-                .into_iter()
-                .map(|id| (id, None))
-                .collect(),
+        match plan & PLAN_KIND_MASK {
+            PLAN_FULL_SCAN => self.ids = table.rowids(&mut state)?,
             PLAN_ROWID => {
-                let rowid: i64 = args.get(0)?;
-                if let Ok(id) = u64::try_from(rowid)
+                if let Some(id) = lookup_rowid(current_filter_argument(0)?)
                     && table.contains_rowid(&mut state, id)?
                 {
-                    vec![(id, None)]
-                } else {
-                    Vec::new()
+                    self.ids.push(id);
                 }
             }
             PLAN_KNN => {
-                let query = parse_vector(args.iter().next().expect("query argument"))
-                    .map_err(|cause| error(cause.to_string()))?;
+                let value = args.iter().next().expect("query argument");
+                if matches!(value, ValueRef::Null) {
+                    return Ok(());
+                }
+                let query = parse_vector(value).map_err(|cause| error(cause.to_string()))?;
                 if query.len() != table.dimensions {
                     return Err(error(format!(
                         "query has {} dimensions; turbovec0 requires {}",
@@ -2847,72 +2706,69 @@ unsafe impl VTabCursor for TurboVecCursor<'_> {
                         table.dimensions
                     )));
                 }
-                let mut argument = 1;
-                let hidden_k = if plan & PLAN_HAS_K != 0 {
-                    let value: i64 = args.get(argument)?;
-                    argument += 1;
-                    Some(
-                        usize::try_from(value)
-                            .map_err(|_| error("k must be a non-negative SQLite INTEGER"))?,
-                    )
+                let mut argument = 2;
+                let k = if plan & PLAN_HAS_K != 0 {
+                    let Some(count) = args.get::<Option<i64>>(1)? else {
+                        return Ok(());
+                    };
+                    self.k = Some(count);
+                    usize::try_from(count)
+                        .map_err(|_| error("k must be a non-negative SQLite INTEGER"))?
                 } else {
-                    None
-                };
-                let limit = if plan & PLAN_HAS_LIMIT != 0 {
-                    let value: i64 = args.get(argument)?;
-                    argument += 1;
-                    usize::try_from(value).ok()
-                } else {
-                    None
-                };
-                let offset = if plan & PLAN_HAS_OFFSET != 0 {
-                    let value: i64 = args.get(argument)?;
-                    argument += 1;
-                    usize::try_from(value).unwrap_or(0)
-                } else {
-                    0
-                };
-                let index = table.ensure_loaded(&mut state)?;
-                let allowlist = if plan & PLAN_HAS_ROWID_FILTER != 0 {
-                    let mut ids = Vec::new();
-                    if plan & PLAN_ROWID_FILTER_IN != 0 {
-                        append_in_values(current_filter_argument(argument)?, &mut ids)?;
-                        ids.retain(|id| index.contains(*id));
+                    let count: i64 = args.get(1)?;
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    let offset = if plan & PLAN_HAS_OFFSET != 0 {
+                        argument += 1;
+                        usize::try_from(args.get::<i64>(2)?.max(0)).unwrap_or(usize::MAX)
                     } else {
-                        let value: i64 = args.get(argument)?;
-                        if let Ok(id) = u64::try_from(value)
-                            && index.contains(id)
-                        {
+                        0
+                    };
+                    // SQLite uses a negative LIMIT for an unbounded scan.
+                    usize::try_from(count)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(offset)
+                };
+                if k == 0 {
+                    return Ok(());
+                }
+                let index = table.ensure_loaded(&mut state)?;
+                let allowlist = if argument < args.len() {
+                    let mut ids = Vec::new();
+                    if plan & PLAN_HAS_ROWID_EQ != 0 {
+                        if let Some(id) = lookup_rowid(current_filter_argument(argument)?) {
                             ids.push(id);
                         }
+                    } else {
+                        visit_in_values(argument, |id| ids.push(id))?;
+                    }
+                    ids.retain(|id| index.contains(*id));
+                    for other in argument + 1..args.len() {
+                        if ids.is_empty() {
+                            return Ok(());
+                        }
+                        let mut members = HashSet::new();
+                        visit_in_values(other, |id| {
+                            members.insert(id);
+                        })?;
+                        ids.retain(|id| members.contains(id));
+                    }
+                    if ids.is_empty() {
+                        return Ok(());
                     }
                     Some(ids)
                 } else {
                     None
                 };
-                let limit_with_offset = limit
-                    .map(|limit| limit.saturating_add(offset))
-                    .unwrap_or_else(|| index.len());
-                let k = hidden_k
-                    .map(|k| k.min(limit_with_offset))
-                    .unwrap_or(limit_with_offset)
-                    .min(index.len());
-                if allowlist.as_ref().is_some_and(Vec::is_empty) {
-                    return Ok(());
-                }
                 let results = index
-                    .try_search_with_allowlist(&query, k, allowlist.as_deref())
+                    .try_search_with_allowlist(&query, k.min(index.len()), allowlist.as_deref())
                     .map_err(|cause| error(format!("TurboVec search failed: {cause}")))?;
-                results
-                    .ids
-                    .into_iter()
-                    .zip(results.scores.into_iter().map(Some))
-                    .collect()
+                self.ids = results.ids;
+                self.scores = results.scores;
             }
             _ => return Err(error(format!("unknown turbovec0 query plan {plan}"))),
-        };
-        drop(state);
-        self.rows = rows;
+        }
         Ok(())
     }
 
@@ -2922,24 +2778,21 @@ unsafe impl VTabCursor for TurboVecCursor<'_> {
     }
 
     fn eof(&self) -> bool {
-        self.position >= self.rows.len()
+        self.position >= self.ids.len()
     }
 
     fn column(&self, context: &mut Context, column: c_int) -> Result<()> {
-        let (_, score) = self
-            .rows
-            .get(self.position)
-            .ok_or_else(|| error("cursor is not positioned on a result row"))?;
         match column {
-            COL_EMBEDDING | COL_K => context.set_result(&Null),
-            COL_SCORE => context.set_result(score),
+            COL_EMBEDDING => context.set_result(&Null),
+            COL_K => context.set_result(&self.k),
+            COL_SCORE => context.set_result(&self.scores.get(self.position).copied()),
             _ => Err(error(format!("unknown turbovec0 column {column}"))),
         }
     }
 
     fn rowid(&self) -> Result<i64> {
-        let (id, _) = self
-            .rows
+        let id = self
+            .ids
             .get(self.position)
             .ok_or_else(|| error("cursor is not positioned on a result row"))?;
         i64::try_from(*id).map_err(|_| error("TurboVec id is too large for a SQLite rowid"))

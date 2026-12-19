@@ -41,6 +41,25 @@ def check(extension: Path, directory: Path, dimensions: int, count: int) -> None
         db = connect(database, extension)
         if warm:
             assert scores(db, x, count) == expected
+        # The table first joins a transaction under multiple existing
+        # savepoints. SQLite may only send xSavepoint for the deepest level.
+        for start in ("begin", "savepoint transaction_root"):
+            db.execute(start)
+            db.execute("savepoint earlier")
+            db.execute("savepoint later")
+            db.execute("insert or replace into v(rowid,embedding) values(1,?)", (y,))
+            db.execute("rollback to earlier")
+            assert scores(db, x, count) == expected
+            db.execute("delete from v where rowid=2")
+            db.execute("rollback to earlier")
+            db.execute("release earlier")
+            db.execute("commit")
+            assert scores(db, x, count) == expected
+            assert db.execute("pragma integrity_check").fetchall() == [("ok",)]
+        db.close()
+        db = connect(database, extension)
+        if warm:
+            assert scores(db, x, count) == expected
         # No preceding BEGIN: SQLite uses xRollbackTo(-1) for this savepoint.
         db.execute("savepoint outer_point")
         db.execute("insert or replace into v(rowid,embedding) values(1,?)", (y,))

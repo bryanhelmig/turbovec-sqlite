@@ -45,7 +45,7 @@ static int check_virtual_table(sqlite3 *database) {
     sqlite3_finalize(statement);
 
     if (sqlite3_prepare_v2(database,
-                           "select rowid from v where embedding match ? "
+                           "select rowid from v where embedding match ? and rowid in (1,2,99) "
                            "order by score desc limit 1",
                            -1, &statement, NULL) != SQLITE_OK) {
         return fail(database, "static turbovec0 query prepare failed");

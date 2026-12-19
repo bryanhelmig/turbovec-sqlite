@@ -30,11 +30,12 @@ A SQLite virtual table is both a planner protocol and a transaction participant:
 - savepoint callbacks keep nested rollback consistent with in-memory state.
 - `xShadowName` identifies extension-owned implementation tables.
 
-`turbovec0` consumes `embedding MATCH ?`, integer `rowid IN (...)`, ordinary
-`LIMIT`, and descending score order. A hidden `k` constraint names the candidate
-count where `LIMIT` cannot reach, which is what makes a join-driven batch of
-queries work. It supports point rowid lookup and full rowid scans for ordinary
-SQLite operations such as `DELETE` and `count(*)`.
+`turbovec0` consumes `embedding MATCH ?`, integer `rowid IN (...)`, and a
+candidate count. With `ORDER BY score DESC LIMIT n OFFSET m` it requests
+`n + m` candidates and leaves the offset to SQLite. An explicit hidden `k`
+takes precedence and leaves ordering and pagination to SQLite. Either the
+query or `k` can come from an outer join loop. Point rowid lookup and full
+rowid scans support ordinary operations such as `DELETE` and `count(*)`.
 
 SQLite offers each join order to `xBestIndex` in turn, and in some of them the
 query vector is not yet in scope, so the `MATCH` arrives unusable. The module
@@ -46,8 +47,13 @@ plans at all. When the planner can see the `k` or `LIMIT` value, the module
 reports it as the plan's row count so surrounding joins are sized correctly.
 
 SQLite presents `IN` to `xBestIndex` as an equality constraint. The module uses
-SQLite's all-at-once IN API to receive the complete rowid set in one cursor
-call, drops IDs without vectors, and hands the remaining IDs to `IdMapIndex`.
+SQLite's all-at-once IN API to receive every rowid list in one cursor call.
+It intersects those lists, drops IDs without vectors, and hands the remaining
+IDs to `IdMapIndex`. In a single-table LIMIT search, rowid equality also
+restricts the search. With explicit `k`, SQLite applies scalar equalities
+after ranking because a parameter and a join key can look identical to
+`xBestIndex`. Pushing the join key into the search would give each outer
+row its own candidate budget and change the result with join order.
 Search selects candidates within the allowed set, so disallowed rows cannot
 consume the shortlist. Staged search can still miss a higher-scoring allowed
 row; the classic route computes exact top-k under the compressed score.
@@ -104,6 +110,10 @@ between a delta and a compaction without the index; only a compaction loads
 it. Loading an index deserializes the base, replays delta batches in
 generation order, and checks the result against the `_info` row count.
 
+Cold loads and warm catch-up compare row, byte and operation counts against
+`_info`. Dropping the first of two replacement batches preserves both the row
+count and the final generation. The delta totals catch that loss.
+
 The row count lives in `_info` rather than being counted from `_ids` because
 every commit and every planner estimate needs it, and counting `_ids` walks its
 whole B-tree: 7.7 MiB at a million rows, against one row. `PRAGMA
@@ -127,13 +137,16 @@ instead of writing rows that `_ids` would not record. The error is SQLite's
 been enough: an open 0.2.0 connection reads only `generation` before writing a
 delta, and its delta write accepts any byte length. Deleting the row also needs
 no schema change to an existing table inside the commit. The upgraded index
-keeps an empty `_meta`; a new index never creates one.
+keeps an empty `_meta`. A new index never creates one. Rename and drop only
+operate on the active layout. For a current index they leave `_meta` alone,
+since it could be an application table. This can leave an empty legacy
+`_meta` at the original name after an upgraded index is renamed or dropped.
 
 `_info.format` is 1. A later build that must be refused by this one raises it,
 and this build then reports the unsupported format by number.
 
-Compaction is deliberately simple. When deltas reach 25% of the base bytes,
-16 MiB, or 25% of the current row count (with a 10,000-operation floor),
+When deltas reach 25% of the base bytes (with a 16 MiB floor)
+or 25% of the current row count (with a 10,000-operation floor),
 `IdMapIndex::write_to_writer` streams the current index into the existing 4 MiB
 base chunks and removes every delta. Small indexes compact immediately. SQLite
 errors survive the writer interface, and a guard preserves the application's
@@ -158,12 +171,12 @@ image kept two full copies alive for the length of the open.
 Every committed write increments `generation`. A reader checks this cheap value
 before using its cache. When only delta batches have appeared since its own
 generation it replays those and keeps its warm index; otherwise it rebuilds. The
-base image is provably unchanged whenever the oldest surviving delta is no newer
-than the reader's generation, because compaction rewrites the base and deletes
-every delta in one statement — a delta older than the reader could not have
-survived one. Replay applies to the live copy, so the reader marks itself for a
-full reload before starting and clears that only after a complete, contiguous
-catch-up. The shadow tables remain normal SQLite storage, so WAL, backup, atomic
+base image is unchanged if the newer batches start exactly one generation after
+the reader and continue without a gap to the current generation. A compaction
+would have consumed a generation and removed all earlier batches. This also
+covers the first delta after a compaction. The reader takes its index out of
+the cache during replay and restores it only after a successful catch-up.
+The shadow tables remain normal SQLite storage, so WAL, backup, atomic
 commit, and crash recovery stay SQLite's job.
 
 The reference BLOB functions are the simplest oracle, but each mutation and
@@ -231,8 +244,9 @@ calls that host API-table function directly.
   that consumes a `Vec<u8>` would remove the last copy.
 - Delta inserts and replacements retain raw float32 vectors until compaction;
   deletes retain only rowids.
-- Allowlist pushdown accepts SQLite INTEGER rowids, not arbitrary virtual-table
-  column predicates. Express metadata filters as a rowid subquery.
+- Rowid lookups accept values SQLite can convert to non-negative integers
+  without rounding. Writes require SQLite INTEGER rowids. Express metadata
+  filters as a rowid subquery.
 - No automatic content triggers or WASM build.
 - A long-running crash/fuzz campaign remains release work.
 

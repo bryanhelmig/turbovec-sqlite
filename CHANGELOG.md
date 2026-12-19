@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.3 — 2026-12-19
+
+Upgrading from 0.4.2 requires no database migration or index rebuild.
+Replace the extension or relink static builds and restart the application.
+
+- Restrict rename and drop to the active storage layout. Current indexes
+  leave unrelated `_meta` tables and empty legacy metadata tables alone.
+- Check stored row and delta totals on load, reader catch-up, and
+  `turbovec_info()`. Missing leading replacement batches now produce an
+  error on load instead of silently returning stale vectors.
+- Remove repeated scans of the transaction log during bulk inserts and
+  deletes. Warm readers can replay the first delta after a compaction.
+- Allow joined queries to supply `k` per row. An explicit `k` defines the
+  candidate set before SQLite orders or paginates it. Selecting `k` now
+  returns its supplied value. A NULL equality on `k` or `rowid` matches no rows.
+- Intersect rowid allowlists before ranking. With explicit `k`, scalar
+  `rowid = ...` filters now apply after ranking so joins give the same results
+  in either loop order. Use `rowid IN (SELECT ...)` to prefilter.
+- Reject unsupported filters with a bare `LIMIT` instead of silently returning
+  too few matches on older SQLite versions.
+- Fix rollback to nested savepoints opened before the first vector write.
+  Keep `turbovec_info()` on one WAL snapshot during concurrent writes and
+  recognize quoted module names.
+- Keep SQLite callbacks typed and use a single static module definition.
+- Update `crc32fast` to 1.5.6, `serde_json` to 1.0.157 and Serde to 1.0.230.
+  SQLite 3.44 remains supported. Keep the host SQLite engine patched separately.
+
 ## 0.4.2 — 2026-11-03
 
 - Update `serde_json` from 1.0.151 to 1.0.154. The parser now reports

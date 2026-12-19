@@ -138,7 +138,12 @@ fn check_format(bytes: &[u8]) -> std::result::Result<IndexFormat, String> {
     Ok(IndexFormat { version, revision })
 }
 
-fn load_index(bytes: &[u8]) -> Result<IdMapIndex> {
+fn load_index(value: ValueRef<'_>) -> Result<IdMapIndex> {
+    // TurboVec owns the decoded index. Borrow SQLite's input for the decode
+    // instead of duplicating a potentially large serialized image first.
+    let ValueRef::Blob(bytes) = value else {
+        return Err(function_error("TurboVec index must be a BLOB"));
+    };
     check_format(bytes).map_err(function_error)?;
     IdMapIndex::from_bytes(bytes)
         .map_err(|error| function_error(format!("invalid TurboVec index BLOB: {error}")))
@@ -181,10 +186,9 @@ fn new_index(ctx: &FunctionContext<'_>) -> Result<Vec<u8>> {
 }
 
 fn add_vector(ctx: &FunctionContext<'_>) -> Result<Vec<u8>> {
-    let payload: Vec<u8> = ctx.get(0)?;
     let id = checked_id(ctx.get(1)?)?;
     let vector = parse_vector(ctx.get_raw(2))?;
-    let mut index = load_index(&payload)?;
+    let mut index = load_index(ctx.get_raw(0))?;
     validate_vector_dim(&index, &vector)?;
     index
         .add_with_ids(&vector, &[id])
@@ -193,9 +197,8 @@ fn add_vector(ctx: &FunctionContext<'_>) -> Result<Vec<u8>> {
 }
 
 fn remove_vector(ctx: &FunctionContext<'_>) -> Result<Vec<u8>> {
-    let payload: Vec<u8> = ctx.get(0)?;
     let id = checked_id(ctx.get(1)?)?;
-    let mut index = load_index(&payload)?;
+    let mut index = load_index(ctx.get_raw(0))?;
     if !index.remove(id) {
         return Err(function_error(format!("cannot remove unknown id {id}")));
     }
@@ -203,22 +206,19 @@ fn remove_vector(ctx: &FunctionContext<'_>) -> Result<Vec<u8>> {
 }
 
 fn index_len(ctx: &FunctionContext<'_>) -> Result<i64> {
-    let payload: Vec<u8> = ctx.get(0)?;
-    i64::try_from(load_index(&payload)?.len())
+    i64::try_from(load_index(ctx.get_raw(0))?.len())
         .map_err(|_| function_error("index length does not fit in a SQLite INTEGER"))
 }
 
 fn index_dim(ctx: &FunctionContext<'_>) -> Result<i64> {
-    let payload: Vec<u8> = ctx.get(0)?;
-    let dim = load_index(&payload)?
+    let dim = load_index(ctx.get_raw(0))?
         .dim_opt()
         .ok_or_else(|| function_error("TurboVec index has no committed dimension"))?;
     i64::try_from(dim).map_err(|_| function_error("index dimension does not fit in an INTEGER"))
 }
 
 fn index_bit_width(ctx: &FunctionContext<'_>) -> Result<i64> {
-    let payload: Vec<u8> = ctx.get(0)?;
-    i64::try_from(load_index(&payload)?.bit_width())
+    i64::try_from(load_index(ctx.get_raw(0))?.bit_width())
         .map_err(|_| function_error("bit width does not fit in an INTEGER"))
 }
 
@@ -356,14 +356,17 @@ unsafe impl<'vtab> VTab<'vtab> for KnnTable {
 #[repr(C)]
 struct KnnCursor<'vtab> {
     base: ffi::sqlite3_vtab_cursor,
-    rows: Vec<(u64, f32)>,
+    ids: Vec<u64>,
+    scores: Vec<f32>,
+    k: i64,
     position: usize,
     phantom: PhantomData<&'vtab KnnTable>,
 }
 
 unsafe impl VTabCursor for KnnCursor<'_> {
     fn filter(&mut self, idx_num: c_int, _idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
-        self.rows.clear();
+        self.ids.clear();
+        self.scores.clear();
         self.position = 0;
         if idx_num != PLAN_KNN || args.len() != 3 {
             return Err(module_error(
@@ -371,18 +374,20 @@ unsafe impl VTabCursor for KnnCursor<'_> {
             ));
         }
 
-        let payload: Vec<u8> = args.get(0)?;
         let query = parse_vector(args.iter().nth(1).expect("three arguments"))?;
         let k_raw: i64 = args.get(2)?;
         let k = usize::try_from(k_raw)
             .map_err(|_| module_error("k must be a non-negative SQLite INTEGER"))?;
 
-        let index = load_index(&payload).map_err(|error| module_error(error.to_string()))?;
+        let index = load_index(args.iter().next().expect("three arguments"))
+            .map_err(|error| module_error(error.to_string()))?;
         validate_vector_dim(&index, &query).map_err(|error| module_error(error.to_string()))?;
         let results = index
             .try_search(&query, k)
             .map_err(|error| module_error(format!("TurboVec search failed: {error}")))?;
-        self.rows = results.ids.into_iter().zip(results.scores).collect();
+        self.ids = results.ids;
+        self.scores = results.scores;
+        self.k = k_raw;
         Ok(())
     }
 
@@ -392,11 +397,11 @@ unsafe impl VTabCursor for KnnCursor<'_> {
     }
 
     fn eof(&self) -> bool {
-        self.position >= self.rows.len()
+        self.position >= self.ids.len()
     }
 
     fn column(&self, ctx: &mut Context, column: c_int) -> Result<()> {
-        let Some((id, score)) = self.rows.get(self.position).copied() else {
+        let Some(&id) = self.ids.get(self.position) else {
             return Err(module_error("cursor is not positioned on a result row"));
         };
         match column {
@@ -404,8 +409,9 @@ unsafe impl VTabCursor for KnnCursor<'_> {
                 &i64::try_from(id)
                     .map_err(|_| module_error("TurboVec id is too large for a SQLite INTEGER"))?,
             ),
-            COL_SCORE => ctx.set_result(&f64::from(score)),
-            COL_INDEX | COL_QUERY | COL_K => ctx.set_result(&Null),
+            COL_SCORE => ctx.set_result(&f64::from(self.scores[self.position])),
+            COL_K => ctx.set_result(&self.k),
+            COL_INDEX | COL_QUERY => ctx.set_result(&Null),
             _ => Err(module_error(format!("unknown result column {column}"))),
         }
     }

@@ -19,7 +19,7 @@ Release archives contain the loadable library, static library, C header,
 examples, license notices, and SHA-256 checksum:
 
 ```sh
-version=0.4.2
+version=0.4.3
 asset=turbovec-sqlite-$version-macos-aarch64.tar.gz
 base=https://github.com/bryanhelmig/turbovec-sqlite/releases/download/sqlite-v$version
 curl -fLO "$base/$asset"
@@ -35,7 +35,7 @@ Load the dynamic library in SQLite. SQLite supplies the platform suffix when
 it is omitted:
 
 ```sql
-.load ./turbovec-sqlite-0.4.2-macos-aarch64/libturbovec_sqlite
+.load ./turbovec-sqlite-0.4.3-macos-aarch64/libturbovec_sqlite
 select turbovec_version();
 ```
 
@@ -108,8 +108,10 @@ Delete a vector:
 delete from document_vectors where rowid = :id;
 ```
 
-Run filtered KNN. The `rowid IN` subquery is pushed into the compressed scan,
-so this returns the true top 10 among eligible rows under TurboVec's score.
+Run filtered KNN. TurboVec restricts the search to the rowids from the
+`rowid IN` subquery before selecting candidates. A full scan returns the
+top 10 eligible rows under the compressed score. On large indexes, staged
+search can miss a higher-scoring eligible row.
 
 ```sql
 select rowid, score
@@ -137,7 +139,20 @@ join document_vectors v
 order by q.qid, v.score desc;
 ```
 
-Scores are approximate inner products; larger is better. Normalize vectors
+You can also supply `v.k = q.requested_count` to vary the count per query.
+With an explicit `k`, SQLite sorts and paginates the returned candidates.
+For example, `k = 20 ORDER BY rowid LIMIT 5` selects the five smallest rowids
+among the 20 nearest candidates. Without `k`, use `ORDER BY score DESC LIMIT n`.
+
+With explicit `k`, SQLite applies scalar filters including `rowid = ?` and
+rowid joins **after** ranking. To restrict the search itself, use
+`rowid IN (SELECT ...)`, even for one ID. For example, to exclude the query
+document before ranking, use `rowid IN (SELECT id FROM documents WHERE id <> ?)`.
+Multiple allowlists are intersected before the search. A bare `LIMIT` with
+additional filters such as `score < ?` can be rejected. Use an explicit `k`
+to apply those filters to a fixed candidate set.
+
+Scores are approximate inner products. Larger is better. Normalize vectors
 when cosine ranking is desired. Ordinary `UPDATE` is not supported—use
 `INSERT OR REPLACE`.
 
@@ -145,7 +160,7 @@ Inspect the loaded build and one index:
 
 ```sql
 select turbovec_version();
--- 0.4.2
+-- 0.4.3
 
 select json(turbovec_info('document_vectors'));
 -- {"table":"document_vectors","generation":1,"count":370000,
@@ -164,9 +179,10 @@ See [`examples/demo.sql`](examples/demo.sql) for a complete CLI example.
 
 The warm index is per connection, and a connection loads it only for its
 first search or for a commit that compacts. Loading remains O(index), so hold a
-connection open for searches when the host permits it. A connection that only
-writes never loads it: rowid checks, rowid lookups, and `count(*)` read the
-`<name>_ids` shadow table instead. On a 1,000,000-row, 1,536-dimensional index
+connection open for searches when the host permits it. Rowid checks, point
+lookups, and `count(*)` can read the `<name>_ids` shadow table. A writer can
+skip loading the index until compaction. Bases smaller than 1 MiB compact
+on every write transaction. On a 1,000,000-row, 1,536-dimensional index
 (745 MiB base), a one-row delete-and-insert commit from a fresh process took
 0.8 ms and 24.5 MiB peak RSS, against 468 ms and 830 MiB in 0.2.0, with a warm
 page cache. Since 0.1.6, ordinary write cost is proportional to the changes:
@@ -174,9 +190,10 @@ page cache. Since 0.1.6, ordinary write cost is proportional to the changes:
 - deletes append rowids;
 - inserts and replacements append rowids plus float32 vectors;
 - a no-op transaction writes nothing;
-- lazy compaction occasionally rebuilds the base image after deltas reach 25%
-  of the base, 16 MiB, or 25% of the row count (with sensible minimums), and
-  never lets deltas outgrow the base image itself.
+- compaction rebuilds the base when deltas reach either the byte budget or
+  the operation budget. The byte budget is 25% of the base with a 16 MiB
+  minimum, capped at the base size. The operation budget is 25% of the
+  current row count with a 10,000-operation minimum.
 
 A reader holding a connection open no longer rebuilds its warm index when
 another connection commits: it replays only the committed delta batches. On a
@@ -339,6 +356,7 @@ when exact ranking is required.
 ## Compatibility and support
 
 - SQLite 3.44 or newer is required, with loadable-extension support.
+  Keep the host SQLite engine patched separately (see [SECURITY.md](SECURITY.md)).
 - CI tests Linux x86-64 and ARM64, macOS x86-64 and ARM64, and Windows x86-64.
 - CI runs the clients on Python 3.13, Node 24, and Go 1.26.
 - Apple's system Python/SQLite commonly lacks extension loading. Use a
@@ -350,6 +368,10 @@ when exact ranking is required.
 The crate version and base disk format are separate. 0.4.x writes TurboVec
 format v8 revision 1 and reads both v7 revision 2 and v8 revision 1. The SQLite
 shadow-table schema and delta records are unchanged from 0.3.x.
+
+To upgrade from 0.4.2 to 0.4.3, stop the processes using the extension,
+replace the library (or relink static builds), and restart. Existing indexes
+open directly without migration, rebuilding, or re-embedding.
 
 To upgrade a 0.3.x consumer, back up the database with SQLite's backup API (or
 copy it after a clean shutdown and WAL checkpoint), replace the extension,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sqlite3
 import struct
@@ -62,6 +63,32 @@ def payload(db: sqlite3.Connection) -> bytes:
 
 def last_rowid(db: sqlite3.Connection) -> int:
     return db.execute("select last_insert_rowid()").fetchone()[0]
+
+
+def snapshot_regression(extension: Path) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        database = Path(directory) / "wal.db"
+        reader = connect(extension, database)
+        reader.execute("pragma journal_mode=wal")
+        reader.execute('create virtual table v using "turbovec0"(dimensions=8,bit_width=4)')
+        writer = connect(extension, database)
+        committed = False
+
+        def commit_during_info(sql: str) -> None:
+            nonlocal committed
+            if not committed and "SELECT format, generation" in sql:
+                writer.execute("insert into v(rowid,embedding) values (1,'[1,0,0,0,0,0,0,0]')")
+                writer.commit()
+                committed = True
+
+        reader.set_trace_callback(commit_during_info)
+        info = "select turbovec_info('v')"
+        assert json.loads(reader.execute(info).fetchone()[0])["count"] == 0
+        reader.set_trace_callback(None)
+        assert committed
+        assert json.loads(reader.execute(info).fetchone()[0])["count"] == 1
+        writer.close()
+        reader.close()
 
 
 def ignore_regression(extension: Path) -> None:
@@ -126,10 +153,33 @@ def corruption_worker(extension: Path, database: Path, query: str) -> None:
         db.close()
 
 
+def check_corruption_cases(
+    extension: Path, base: Path, dimensions: int, cases: dict[str, str]
+) -> None:
+    for name, mutation in cases.items():
+        database = base.with_name(f"{name}.db")
+        shutil.copyfile(base, database)
+        with sqlite3.connect(database) as db:
+            db.execute(mutation)
+        db.close()
+        # count(*) reads _ids. Both search and diagnostics load the chunks.
+        for query in (knn_query(dimensions), "select turbovec_info('v')"):
+            child = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), str(extension),
+                 "--corrupt-worker", str(database), query],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert child.returncode == 0, (name, query, child.returncode, child.stderr)
+
+
 def corruption_regression(extension: Path) -> None:
     cases = {
         "huge": "update v_info set byte_len=9223372036854775807",
         "negative": "update v_info set byte_len=-1",
+        "negative_generation": "update v_info set generation=-1",
+        "wrong_dimensions": "update v_info set dimensions=16",
+        "wrong_count": "update v_info set row_count=1",
+        "unexpected_delta_marker": "update v_info set byte_len=-byte_len-1",
         "wrong_length": "update v_info set byte_len=byte_len+1",
         "missing_chunk": "delete from v_chunks",
         "wrong_id": "update v_chunks set chunk_id=3",
@@ -144,20 +194,7 @@ def corruption_regression(extension: Path) -> None:
         db = connect(extension, base)
         create(db, 8)
         db.close()
-        for name, mutation in cases.items():
-            database = root / f"{name}.db"
-            shutil.copyfile(base, database)
-            with sqlite3.connect(database) as db:
-                db.execute(mutation)
-            db.close()
-            # count(*) reads _ids, not the chunks; a search must load them.
-            for query in (knn_query(8), "select turbovec_info('v')"):
-                child = subprocess.run(
-                    [sys.executable, str(Path(__file__).resolve()), str(extension),
-                     "--corrupt-worker", str(database), query],
-                    capture_output=True, text=True, timeout=30,
-                )
-                assert child.returncode == 0, (name, query, child.returncode, child.stderr)
+        check_corruption_cases(extension, base, 8, cases)
 
     # Delta records are independently framed and checksummed. Losing the
     # entire log must also fail closed instead of exposing the stale base.
@@ -168,43 +205,33 @@ def corruption_regression(extension: Path) -> None:
         create(db)
         insert_many(db)
         db.commit()
-        db.execute(
-            "insert into v(rowid,embedding) values(?,?)", (ROWS + 1, OTHER)
-        )
-        db.commit()
+        # Losing the oldest of two replacements leaves a contiguous suffix
+        # ending at the right generation and the same number of rows.
+        for rowid in (1, 2):
+            db.execute(
+                "insert or replace into v(rowid,embedding) values(?,?)", (rowid, OTHER)
+            )
+            db.commit()
         assert db.execute(
             "select count(*) from v_chunks where chunk_id<0"
-        ).fetchone() == (1,)
+        ).fetchone() == (2,)
         db.execute("pragma wal_checkpoint(truncate)")
         db.close()
         delta_cases = {
             "missing_delta": "delete from v_chunks where chunk_id<0",
+            "missing_prefix": (
+                "delete from v_chunks where chunk_id="
+                "(select max(chunk_id) from v_chunks where chunk_id<0)"
+            ),
+            "wrong_bytes": "update v_info set delta_bytes=delta_bytes+1",
+            "wrong_operations": "update v_info set delta_operations=delta_operations+1",
             "bad_checksum": (
                 "update v_chunks set data=cast(substr(data,1,length(data)-4)||x'00000000' as blob) "
                 "where chunk_id<0"
             ),
             "wrong_delta_id": "update v_chunks set chunk_id=chunk_id-7 where chunk_id<0",
         }
-        for name, mutation in delta_cases.items():
-            database = root / f"{name}.db"
-            shutil.copyfile(base, database)
-            with sqlite3.connect(database) as db:
-                db.execute(mutation)
-            db.close()
-            child = subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).resolve()),
-                    str(extension),
-                    "--corrupt-worker",
-                    str(database),
-                    knn_query(DIMENSIONS),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            assert child.returncode == 0, (name, child.returncode, child.stderr)
+        check_corruption_cases(extension, base, DIMENSIONS, delta_cases)
 
 
 def streaming_regression(extension: Path) -> None:
@@ -332,7 +359,7 @@ def streaming_regression(extension: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("extension", type=Path)
-    parser.add_argument("--case", choices=("ignore", "corruption", "streaming"))
+    parser.add_argument("--case", choices=("ignore", "corruption", "streaming", "snapshot"))
     parser.add_argument("--corrupt-worker", nargs=2, metavar=("DATABASE", "QUERY"))
     args = parser.parse_args()
     extension = args.extension.resolve()
@@ -340,7 +367,7 @@ def main() -> None:
         corruption_worker(extension, Path(args.corrupt_worker[0]), args.corrupt_worker[1])
         return
     for name, test in (("ignore", ignore_regression), ("corruption", corruption_regression),
-                       ("streaming", streaming_regression)):
+                       ("streaming", streaming_regression), ("snapshot", snapshot_regression)):
         if args.case is None or args.case == name:
             test(extension)
             print(f"turbovec0 {name} storage regression passed")

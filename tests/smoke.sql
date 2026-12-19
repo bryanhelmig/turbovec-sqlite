@@ -2,7 +2,7 @@
 
 create table assertions(ok integer not null check(ok));
 
-insert into assertions values (turbovec_version() = '0.4.2');
+insert into assertions values (turbovec_version() = '0.4.3');
 insert into assertions values (length(turbovec_f32('[1, 2, 3]')) = 12);
 
 create table documents(
@@ -32,9 +32,9 @@ select turbovec_len(payload) = 3
 from vector_indexes;
 
 insert into assertions
-select group_concat(id, ',') = '1,3'
+select group_concat(id, ',') = '1,3' and min(k) = 2 and max(k) = 2
 from (
-  select id
+  select id, k
   from turbovec_knn(
     (select payload from vector_indexes where name = 'documents'),
     '[1, 0, 0, 0, 0, 0, 0, 0]',
@@ -153,12 +153,23 @@ where name in ('renamed_vectors_info', 'renamed_vectors_ids', 'renamed_vectors_c
 insert into assertions
 select integrity_check = 'ok' from pragma_integrity_check;
 
-create virtual table disposable_vectors using turbovec0(dimensions=8, bit_width=4);
+-- Only the legacy layout owns _meta. Neither RENAME nor DROP may touch
+-- application data that happens to use that suffix.
+create table original_meta(note text);
+insert into original_meta values ('keep original');
+create table disposable_vectors_meta(note text);
+insert into disposable_vectors_meta values ('keep disposable');
+create virtual table original using
+  turbovec0(dimensions=8, bit_width=4);
+insert into assertions values (json_extract(turbovec_info('ORIGINAL'), '$.dimensions') = 8);
+alter table original rename to disposable_vectors;
+insert into assertions values ((select note from original_meta) = 'keep original');
 drop table disposable_vectors;
+insert into assertions values ((select note from disposable_vectors_meta) = 'keep disposable');
 insert into assertions
 select count(*) = 0
 from pragma_table_list
-where name like 'disposable_vectors%';
+where name like 'disposable_vectors%' and name != 'disposable_vectors_meta';
 
 begin immediate;
 update vector_indexes

@@ -81,6 +81,8 @@ def check_incremental_catch_up(database: Path, extension: Path) -> None:
     reader = connect(database, extension)
     model = set(range(1, BASE_ROWS + 1))
     assert ids(reader, "deltas") == model
+    # A rowid scan alone only reads _ids. Force a warm copy of the base.
+    assert top(reader, "deltas", filler)
 
     # An insert the reader has never seen, committed as a delta batch.
     added = vector(BASE_ROWS + 1)
@@ -100,6 +102,19 @@ def check_incremental_catch_up(database: Path, extension: Path) -> None:
         writer.execute(
             "insert or replace into deltas(rowid, embedding) values (1, ?)", (replaced,)
         )
+    # A warm copy must reject a bad replay total just as a cold load does.
+    # Repeat the query to prove the failed catch-up did not publish its cache.
+    with writer:
+        writer.execute("update deltas_info set delta_operations=delta_operations+1")
+    for _ in range(2):
+        try:
+            top(reader, "deltas", replaced)
+        except sqlite3.DatabaseError as cause:
+            assert "delta operation count" in str(cause), cause
+        else:
+            raise AssertionError("reader accepted incorrect delta metadata")
+    with writer:
+        writer.execute("update deltas_info set delta_operations=delta_operations-1")
     assert top(reader, "deltas", replaced)[0][0] == 1
     matched = reader.execute(
         "select score from deltas where embedding match ? and rowid=1 "
