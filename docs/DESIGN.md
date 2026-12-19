@@ -48,8 +48,12 @@ reports it as the plan's row count so surrounding joins are sized correctly.
 
 SQLite presents `IN` to `xBestIndex` as an equality constraint. The module uses
 SQLite's all-at-once IN API to receive every rowid list in one cursor call.
-It intersects those lists with any point lookup, drops IDs without vectors,
-and hands the remaining IDs to `IdMapIndex`.
+It intersects those lists, drops IDs without vectors, and hands the remaining
+IDs to `IdMapIndex`. In a single-table LIMIT search, rowid equality also
+restricts the search. With explicit `k`, SQLite applies scalar equalities
+after ranking because a parameter and a join key can look identical to
+`xBestIndex`. Pushing the join key into the search would give each outer
+row its own candidate budget and change the result with join order.
 Search selects candidates within the allowed set, so disallowed rows cannot
 consume the shortlist. Staged search can still miss a higher-scoring allowed
 row; the classic route computes exact top-k under the compressed score.
@@ -240,8 +244,9 @@ calls that host API-table function directly.
   that consumes a `Vec<u8>` would remove the last copy.
 - Delta inserts and replacements retain raw float32 vectors until compaction;
   deletes retain only rowids.
-- Allowlist pushdown accepts SQLite INTEGER rowids, not arbitrary virtual-table
-  column predicates. Express metadata filters as a rowid subquery.
+- Rowid lookups accept values SQLite can convert to non-negative integers
+  without rounding. Writes require SQLite INTEGER rowids. Express metadata
+  filters as a rowid subquery.
 - No automatic content triggers or WASM build.
 - A long-running crash/fuzz campaign remains release work.
 

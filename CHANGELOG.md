@@ -15,8 +15,14 @@ Replace the extension or relink static builds and restart the application.
 - Allow joined queries to supply `k` per row. An explicit `k` defines the
   candidate set before SQLite orders or paginates it. Selecting `k` now
   returns its supplied value. A NULL equality on `k` or `rowid` matches no rows.
-- Intersect rowid allowlists and point lookups before selecting the nearest
-  candidates. Changing the order of these filters now gives the same result.
+- Intersect rowid allowlists before ranking. With explicit `k`, scalar
+  `rowid = ...` filters now apply after ranking so joins give the same results
+  in either loop order. Use `rowid IN (SELECT ...)` to prefilter.
+- Reject unsupported filters with a bare `LIMIT` instead of silently returning
+  too few matches on older SQLite versions.
+- Fix rollback to nested savepoints opened before the first vector write.
+  Keep `turbovec_info()` on one WAL snapshot during concurrent writes and
+  recognize quoted module names.
 - Keep SQLite callbacks typed and use a single static module definition.
 - Update `crc32fast` to 1.5.6, `serde_json` to 1.0.157 and Serde to 1.0.230.
   SQLite 3.44 remains supported. Keep the host SQLite engine patched separately.

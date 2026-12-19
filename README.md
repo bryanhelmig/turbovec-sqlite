@@ -144,6 +144,14 @@ With an explicit `k`, SQLite sorts and paginates the returned candidates.
 For example, `k = 20 ORDER BY rowid LIMIT 5` selects the five smallest rowids
 among the 20 nearest candidates. Without `k`, use `ORDER BY score DESC LIMIT n`.
 
+With explicit `k`, SQLite applies scalar filters including `rowid = ?` and
+rowid joins **after** ranking. To restrict the search itself, use
+`rowid IN (SELECT ...)`, even for one ID. For example, to exclude the query
+document before ranking, use `rowid IN (SELECT id FROM documents WHERE id <> ?)`.
+Multiple allowlists are intersected before the search. A bare `LIMIT` with
+additional filters such as `score < ?` can be rejected. Use an explicit `k`
+to apply those filters to a fixed candidate set.
+
 Scores are approximate inner products. Larger is better. Normalize vectors
 when cosine ranking is desired. Ordinary `UPDATE` is not supported—use
 `INSERT OR REPLACE`.

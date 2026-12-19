@@ -34,7 +34,7 @@ def vector(rowid: int) -> bytes:
 
 def search(
     connection: sqlite3.Connection,
-    query: bytes,
+    query: bytes | None,
     where: str | None,
     parameters: tuple[object, ...] = (),
     tail: str = "limit 10",
@@ -119,21 +119,51 @@ def main() -> None:
 
         chosen = expected[0][0]
         assert search(connection, query, "rowid=?", (chosen,))[0][0] == chosen
-        # All rowid restrictions apply before ranking, independent of the
-        # order of the predicates. The best overall match is ineligible.
+        # Multiple lists intersect before ranking. With explicit k, scalar
+        # equality (possibly a join key) filters the ranked candidates.
         best, other, last = (full[i][0] for i in (0, 40, 100))
-        for a, b in (
-            (f"rowid={other}", f"rowid in ({best},{other})"),
-            (f"rowid in ({best},{other})", f"rowid in ({other},{last})"),
+        for a, b, top_one in (
+            (f"rowid={other}", f"rowid in ({best},{other})", []),
+            (f"rowid in ({best},{other})", f"rowid in ({other},{last})", [other]),
         ):
             for first, second in ((a, b), (b, a)):
-                for extra, tail in ((" and k=1", ""), ("", "limit 1")):
+                for extra, tail, ids in (
+                    (" and k=1", "", top_one), (" and k=2", "", [other]), ("", "limit 1", [other])
+                ):
                     result = search(connection, query, f"{first} and {second}{extra}", tail=tail)
-                    assert [row[0] for row in result] == [other], (first, second, result)
+                    assert [row[0] for row in result] == ids, (first, second, result)
         assert search(
             connection, query, f"rowid in ({best},{other}) and rowid in ({last},9999) and k=1",
             tail="",
         ) == []
+        for value, ids in (
+            (float(chosen), [chosen]), (str(chosen), [chosen]), ("invalid", []),
+            (chosen + 0.5, []), (float(2**63), []), (b"1", []),
+        ):
+            assert [r[0] for r in connection.execute(
+                "select rowid from vectors where rowid=?", (value,)
+            )] == ids
+            assert [r[0] for r in search(connection, query, "rowid=?", (value,))] == ids
+        assert search(connection, None, "k=1", tail="") == []
+        # A residual predicate must never silently turn LIMIT into an
+        # insufficient candidate budget on older SQLite releases.
+        for residual in ("rowid != ?", "rowid > ?", "score < ?"):
+            try:
+                search(connection, query, residual, (best,), tail="limit 1")
+            except sqlite3.OperationalError as exc:
+                assert "explicit k" in str(exc), exc
+            else:
+                raise AssertionError(f"accepted residual filter with bare LIMIT: {residual}")
+
+        # Forcing documents into the outer loop must not change global
+        # top-k into a separate singleton KNN for each document.
+        global_top = search(connection, query, "k=5", tail="")
+        for join in ("join", "cross join"):
+            joined = connection.execute(
+                f"select v.rowid from documents d {join} vectors v on d.id=v.rowid "
+                "where v.embedding match ? and v.k=5 order by v.score desc,v.rowid", (query,)
+            ).fetchall()
+            assert sorted(r[0] for r in joined) == sorted(r[0] for r in global_top), joined
         for predicate_null in ("rowid=?", "rowid in (?)"):
             assert search(connection, query, predicate_null, (None,)) == []
             assert connection.execute(

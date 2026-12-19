@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import sqlite3
 import struct
@@ -62,6 +63,32 @@ def payload(db: sqlite3.Connection) -> bytes:
 
 def last_rowid(db: sqlite3.Connection) -> int:
     return db.execute("select last_insert_rowid()").fetchone()[0]
+
+
+def snapshot_regression(extension: Path) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        database = Path(directory) / "wal.db"
+        reader = connect(extension, database)
+        reader.execute("pragma journal_mode=wal")
+        reader.execute('create virtual table v using "turbovec0"(dimensions=8,bit_width=4)')
+        writer = connect(extension, database)
+        committed = False
+
+        def commit_during_info(sql: str) -> None:
+            nonlocal committed
+            if not committed and "SELECT format, generation" in sql:
+                writer.execute("insert into v(rowid,embedding) values (1,'[1,0,0,0,0,0,0,0]')")
+                writer.commit()
+                committed = True
+
+        reader.set_trace_callback(commit_during_info)
+        info = "select turbovec_info('v')"
+        assert json.loads(reader.execute(info).fetchone()[0])["count"] == 0
+        reader.set_trace_callback(None)
+        assert committed
+        assert json.loads(reader.execute(info).fetchone()[0])["count"] == 1
+        writer.close()
+        reader.close()
 
 
 def ignore_regression(extension: Path) -> None:
@@ -332,7 +359,7 @@ def streaming_regression(extension: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("extension", type=Path)
-    parser.add_argument("--case", choices=("ignore", "corruption", "streaming"))
+    parser.add_argument("--case", choices=("ignore", "corruption", "streaming", "snapshot"))
     parser.add_argument("--corrupt-worker", nargs=2, metavar=("DATABASE", "QUERY"))
     args = parser.parse_args()
     extension = args.extension.resolve()
@@ -340,7 +367,7 @@ def main() -> None:
         corruption_worker(extension, Path(args.corrupt_worker[0]), args.corrupt_worker[1])
         return
     for name, test in (("ignore", ignore_regression), ("corruption", corruption_regression),
-                       ("streaming", streaming_regression)):
+                       ("streaming", streaming_regression), ("snapshot", snapshot_regression)):
         if args.case is None or args.case == name:
             test(extension)
             print(f"turbovec0 {name} storage regression passed")

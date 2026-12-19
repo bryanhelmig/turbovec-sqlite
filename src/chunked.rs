@@ -280,6 +280,23 @@ fn rhs_integer(info: *mut ffi::sqlite3_index_info, index: usize) -> Option<i64> 
     (value >= 0).then_some(value)
 }
 
+/// Apply SQLite numeric affinity for lookup only. Writes still require an
+/// INTEGER. In particular, never round fractional values to a nearby rowid.
+fn lookup_rowid(value: *mut ffi::sqlite3_value) -> Option<u64> {
+    // SAFETY: xFilter and sqlite3_vtab_in_first/next supply protected values
+    // which are read before the callback returns or advances the iterator.
+    unsafe {
+        match ffi::sqlite3_value_numeric_type(value) {
+            ffi::SQLITE_INTEGER => u64::try_from(ffi::sqlite3_value_int64(value)).ok(),
+            ffi::SQLITE_FLOAT => {
+                let id = ffi::sqlite3_value_double(value);
+                (id >= 0.0 && id < -(i64::MIN as f64) && id.fract() == 0.0).then_some(id as u64)
+            }
+            _ => None,
+        }
+    }
+}
+
 fn visit_in_values(argument: usize, mut visit: impl FnMut(u64)) -> Result<()> {
     let list = current_filter_argument(argument)?;
     let (first, next) = PLANNER_API
@@ -289,15 +306,8 @@ fn visit_in_values(argument: usize, mut visit: impl FnMut(u64)) -> Result<()> {
     let mut value = ptr::null_mut();
     let mut result = unsafe { first(list, &mut value) };
     while result == ffi::SQLITE_OK {
-        match unsafe { ffi::sqlite3_value_type(value) } {
-            ffi::SQLITE_INTEGER => {
-                let rowid = unsafe { ffi::sqlite3_value_int64(value) };
-                if let Ok(id) = u64::try_from(rowid) {
-                    visit(id);
-                }
-            }
-            ffi::SQLITE_NULL => {}
-            _ => return Err(error("rowid allowlist values must be SQLite INTEGERs")),
+        if let Some(id) = lookup_rowid(value) {
+            visit(id);
         }
         result = unsafe { next(list, &mut value) };
     }
@@ -351,7 +361,13 @@ unsafe fn set_vtab_error(table: *mut ffi::sqlite3_vtab, message: &str) -> c_int 
 unsafe fn callback_result(table: *mut ffi::sqlite3_vtab, result: Result<()>) -> c_int {
     match result {
         Ok(()) => ffi::SQLITE_OK,
-        Err(cause) => unsafe { set_vtab_error(table, &cause.to_string()) },
+        Err(cause) => {
+            let code = unsafe { set_vtab_error(table, &cause.to_string()) };
+            match cause {
+                Error::SqliteFailure(err, _) if code != ffi::SQLITE_NOMEM => err.extended_code,
+                _ => code,
+            }
+        }
     }
 }
 
@@ -477,18 +493,6 @@ fn connection(handle: *mut ffi::sqlite3) -> Result<Connection> {
     unsafe { Connection::from_handle(handle) }
 }
 
-fn table_exists(connection: &Connection, database: &str, name: &str) -> Result<bool> {
-    connection.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM {}.sqlite_schema \
-             WHERE type='table' AND name=?1 COLLATE NOCASE)",
-            quote(database)
-        ),
-        [name],
-        |row| row.get(0),
-    )
-}
-
 /// Which table holds an index's metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
@@ -501,11 +505,32 @@ enum Layout {
 }
 
 fn detect_layout(connection: &Connection, database: &str, table: &str) -> Result<Layout> {
-    let info = table_exists(connection, database, &format!("{table}_info"))?;
-    let ids = table_exists(connection, database, &format!("{table}_ids"))?;
-    match (info, ids) {
-        (false, false) => Ok(Layout::Legacy),
-        (true, true) => Ok(Layout::Current),
+    // An upgrade creates both tables atomically. Observe them in one read.
+    let count: i64 = connection.query_row(
+        &format!(
+            "SELECT count(*) FROM {}.sqlite_schema \
+             WHERE type='table' AND name COLLATE NOCASE IN (?1, ?2)",
+            quote(database)
+        ),
+        [format!("{table}_info"), format!("{table}_ids")],
+        |row| row.get(0),
+    )?;
+    match count {
+        0 => Ok(Layout::Legacy),
+        2 => {
+            // Check the format before reading any version-specific columns.
+            let format: i64 = connection.query_row(
+                &format!(
+                    "SELECT format FROM {}.{} WHERE id=1",
+                    quote(database),
+                    quote(&format!("{table}_info"))
+                ),
+                [],
+                |row| row.get(0),
+            )?;
+            check_storage_format(format)?;
+            Ok(Layout::Current)
+        }
         _ => Err(error(format!(
             "turbovec0 {table} has only one of its _info and _ids shadow tables"
         ))),
@@ -1129,21 +1154,25 @@ pub(crate) fn table_info(connection: &Connection, qualified_table: &str) -> Resu
     }
 
     let schema = format!("{}.sqlite_schema", quote(database));
-    let create_sql: String = connection
-        .query_row(
-            &format!("SELECT sql FROM {schema} WHERE type='table' AND name=?1 COLLATE NOCASE"),
-            [table],
-            |row| row.get(0),
-        )
-        .map_err(|_| error(format!("unknown SQLite table {qualified_table}")))?;
+    // A scalar SELECT without FROM need not start a read transaction.
+    // Keep the schema cursor open until the last chunk and counter have
+    // been checked, so a concurrent WAL commit cannot split the snapshot.
+    let mut statement = connection.prepare(&format!(
+        "SELECT sql FROM {schema} WHERE type='table' AND name=?1 COLLATE NOCASE"
+    ))?;
+    let mut rows = statement.query([table])?;
+    let create_sql: String = rows
+        .next()?
+        .ok_or_else(|| error(format!("unknown SQLite table {qualified_table}")))?
+        .get(0)?;
     // SQLite preserves the original whitespace between USING and the module.
     let words = create_sql.split_ascii_whitespace();
     let is_turbovec = words.clone().zip(words.skip(1)).any(|(keyword, module)| {
         keyword.eq_ignore_ascii_case("using")
-            && module
-                .split('(')
-                .next()
-                .is_some_and(|name| name.eq_ignore_ascii_case("turbovec0"))
+            && module.split('(').next().is_some_and(|name| {
+                name.trim_matches(['"', '\'', '`', '[', ']'])
+                    .eq_ignore_ascii_case("turbovec0")
+            })
     });
     if !is_turbovec {
         return Err(error(format!(
@@ -1486,17 +1515,7 @@ fn open_storage(
     let layout = detect_layout(connection, database, table)?;
     let metadata = match layout {
         Layout::Legacy => &names.meta,
-        Layout::Current => {
-            // Check the format alone first, so a later layout that changes
-            // other columns is still refused with this message.
-            let format: i64 = connection.query_row(
-                &format!("SELECT format FROM {} WHERE id=1", names.info),
-                [],
-                |row| row.get(0),
-            )?;
-            check_storage_format(format)?;
-            &names.info
-        }
+        Layout::Current => &names.info,
     };
     let stored: (i64, i64) = connection.query_row(
         &format!("SELECT dimensions, bit_width FROM {metadata} WHERE id=1"),
@@ -1995,6 +2014,9 @@ impl TurboVecTable {
         if tail.is_empty() {
             return Ok(());
         }
+        if transaction.synced_changes != 0 {
+            return Err(error("cannot roll back a turbovec0 savepoint after xSync"));
+        }
 
         if let Some(checkpoint) = transaction.destructive_checkpoint.as_ref() {
             let mut index = IdMapIndex::from_bytes(&checkpoint.payload)
@@ -2025,9 +2047,6 @@ impl TurboVecTable {
             match state.index.as_mut() {
                 Some(index) if tail_is_append_only => Self::undo_insert_prefix(index, tail)?,
                 _ => {
-                    if transaction.synced_changes != 0 {
-                        return Err(error("cannot roll back a turbovec0 savepoint after xSync"));
-                    }
                     // Drop the copy, if any. The next use rebuilds it from
                     // committed storage and the retained prefix.
                     state.index = None;
@@ -2035,7 +2054,6 @@ impl TurboVecTable {
             }
         }
         transaction.changes.truncate(change_index);
-        transaction.synced_changes = transaction.synced_changes.min(change_index);
         Ok(())
     }
 
@@ -2053,6 +2071,7 @@ impl TurboVecTable {
             })
             .and_then(|rows| i64::try_from(rows).ok())
             .unwrap_or(DEFAULT_ESTIMATED_ROWS)
+            .max(1)
     }
 
     fn savepoint(&mut self, id: c_int) -> Result<()> {
@@ -2088,22 +2107,18 @@ impl TurboVecTable {
             .state
             .lock()
             .map_err(|_| error("turbovec0 state lock is poisoned"))?;
-        // A SAVEPOINT that opens the transaction has no xSavepoint callback.
-        // SQLite rolls it back with -1, meaning the transaction's beginning,
-        // while keeping the transaction open for more writes or rollbacks.
-        let change_index = if id == -1 {
-            0
-        } else {
-            state
-                .transaction
-                .as_ref()
-                .ok_or_else(|| error("turbovec0 has no active transaction"))?
-                .savepoints
-                .iter()
-                .rev()
-                .find(|(existing, _)| *existing == id)
-                .map(|(_, change_index)| *change_index)
-                .ok_or_else(|| error(format!("unknown turbovec0 savepoint {id}")))?
+        // When the first write follows several SAVEPOINTs, SQLite tells us
+        // only about the innermost one. Earlier levels (including -1 for a
+        // transaction opened by SAVEPOINT) all predate our first change.
+        let savepoints = &state
+            .transaction
+            .as_ref()
+            .ok_or_else(|| error("turbovec0 has no active transaction"))?
+            .savepoints;
+        let change_index = match savepoints.iter().rev().find(|(level, _)| *level <= id) {
+            None => 0,
+            Some((level, position)) if *level == id => *position,
+            Some(_) => return Err(error(format!("unknown turbovec0 savepoint {id}"))),
         };
         self.restore_to(&mut state, change_index)?;
         state
@@ -2143,6 +2158,7 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
         let mut k = None;
         let mut limit = None;
         let mut offset = None;
+        let mut residual_filter = false;
         for (index, constraint) in info.constraints().enumerate() {
             if !constraint.is_usable() {
                 match (constraint.column(), constraint.operator()) {
@@ -2159,16 +2175,16 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
                     if vtab_in(current_index_info()?, index, -1)? {
                         rowid_lists.push(index);
                     } else {
-                        rowid = Some(index);
+                        residual_filter |= rowid.replace(index).is_some();
                     }
                 }
                 (COL_EMBEDDING, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_MATCH) => {
-                    query = Some(index)
+                    residual_filter |= query.replace(index).is_some();
                 }
                 (COL_K, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ) => k = Some(index),
                 (_, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_LIMIT) => limit = Some(index),
                 (_, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_OFFSET) => offset = Some(index),
-                _ => {}
+                _ => residual_filter = true,
             }
         }
 
@@ -2183,6 +2199,21 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
             // SQLite try the loop order that brings that table into scope.
             if k.is_none() && unusable_k {
                 return Ok(false);
+            }
+            // Older SQLite releases can offer LIMIT even if SQLite must
+            // still evaluate e.g. rowid != ? after our search. Using LIMIT
+            // as k then silently drops eligible neighbors.
+            if k.is_none() && residual_filter {
+                return Err(error(
+                    "turbovec0 MATCH with extra filters requires an explicit k or a rowid IN subquery",
+                ));
+            }
+            // With explicit k, a scalar equality can be the join condition
+            // v.rowid = docs.id. Ranking each outer id in isolation returns
+            // more than k rows and makes results depend on join order.
+            // Leave scalar predicates to SQLite and only prefilter IN sets.
+            if k.is_some() {
+                rowid = None;
             }
             let Some(count) = k.or(limit) else {
                 return Err(error(
@@ -2656,16 +2687,18 @@ unsafe impl VTabCursor for TurboVecCursor<'_> {
         match plan & PLAN_KIND_MASK {
             PLAN_FULL_SCAN => self.ids = table.rowids(&mut state)?,
             PLAN_ROWID => {
-                if let Some(rowid) = args.get::<Option<i64>>(0)?
-                    && let Ok(id) = u64::try_from(rowid)
+                if let Some(id) = lookup_rowid(current_filter_argument(0)?)
                     && table.contains_rowid(&mut state, id)?
                 {
                     self.ids.push(id);
                 }
             }
             PLAN_KNN => {
-                let query = parse_vector(args.iter().next().expect("query argument"))
-                    .map_err(|cause| error(cause.to_string()))?;
+                let value = args.iter().next().expect("query argument");
+                if matches!(value, ValueRef::Null) {
+                    return Ok(());
+                }
+                let query = parse_vector(value).map_err(|cause| error(cause.to_string()))?;
                 if query.len() != table.dimensions {
                     return Err(error(format!(
                         "query has {} dimensions; turbovec0 requires {}",
@@ -2683,9 +2716,12 @@ unsafe impl VTabCursor for TurboVecCursor<'_> {
                         .map_err(|_| error("k must be a non-negative SQLite INTEGER"))?
                 } else {
                     let count: i64 = args.get(1)?;
+                    if count == 0 {
+                        return Ok(());
+                    }
                     let offset = if plan & PLAN_HAS_OFFSET != 0 {
                         argument += 1;
-                        args.get::<i64>(2)?.max(0) as usize
+                        usize::try_from(args.get::<i64>(2)?.max(0)).unwrap_or(usize::MAX)
                     } else {
                         0
                     };
@@ -2701,9 +2737,7 @@ unsafe impl VTabCursor for TurboVecCursor<'_> {
                 let allowlist = if argument < args.len() {
                     let mut ids = Vec::new();
                     if plan & PLAN_HAS_ROWID_EQ != 0 {
-                        if let Some(rowid) = args.get::<Option<i64>>(argument)?
-                            && let Ok(id) = u64::try_from(rowid)
-                        {
+                        if let Some(id) = lookup_rowid(current_filter_argument(argument)?) {
                             ids.push(id);
                         }
                     } else {
