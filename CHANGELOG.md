@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.4.3 — 2026-12-19
+
+Upgrading from 0.4.2 requires no database migration or index rebuild.
+Replace the extension or relink static builds and restart the application.
 
 - Restrict rename and drop to the active storage layout. Current indexes
   leave unrelated `_meta` tables and empty legacy metadata tables alone.
@@ -9,12 +12,13 @@
   error on load instead of silently returning stale vectors.
 - Remove repeated scans of the transaction log during bulk inserts and
   deletes. Warm readers can replay the first delta after a compaction.
-  The storage format is unchanged.
 - Allow joined queries to supply `k` per row. An explicit `k` defines the
   candidate set before SQLite orders or paginates it. Selecting `k` now
   returns its supplied value. A NULL rowid equality matches no rows.
-- Update `crc32fast` to 1.5.6, `serde_json` to 1.0.157, and the pinned
-  Python, Node and Go setup actions. Keep SQLite 3.44 support.
+- Keep SQLite callbacks typed and use a single static module definition.
+- Update `crc32fast` to 1.5.6, `serde_json` to 1.0.157 and Serde to
+  1.0.230. SQLite 3.44 remains
+  supported. Keep the host SQLite engine patched separately.
 
 ## 0.4.2 — 2026-11-03
 

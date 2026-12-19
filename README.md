@@ -19,7 +19,7 @@ Release archives contain the loadable library, static library, C header,
 examples, license notices, and SHA-256 checksum:
 
 ```sh
-version=0.4.2
+version=0.4.3
 asset=turbovec-sqlite-$version-macos-aarch64.tar.gz
 base=https://github.com/bryanhelmig/turbovec-sqlite/releases/download/sqlite-v$version
 curl -fLO "$base/$asset"
@@ -35,7 +35,7 @@ Load the dynamic library in SQLite. SQLite supplies the platform suffix when
 it is omitted:
 
 ```sql
-.load ./turbovec-sqlite-0.4.2-macos-aarch64/libturbovec_sqlite
+.load ./turbovec-sqlite-0.4.3-macos-aarch64/libturbovec_sqlite
 select turbovec_version();
 ```
 
@@ -152,7 +152,7 @@ Inspect the loaded build and one index:
 
 ```sql
 select turbovec_version();
--- 0.4.2
+-- 0.4.3
 
 select json(turbovec_info('document_vectors'));
 -- {"table":"document_vectors","generation":1,"count":370000,
@@ -348,6 +348,7 @@ when exact ranking is required.
 ## Compatibility and support
 
 - SQLite 3.44 or newer is required, with loadable-extension support.
+  Keep the host SQLite engine patched separately (see [SECURITY.md](SECURITY.md)).
 - CI tests Linux x86-64 and ARM64, macOS x86-64 and ARM64, and Windows x86-64.
 - CI runs the clients on Python 3.13, Node 24, and Go 1.26.
 - Apple's system Python/SQLite commonly lacks extension loading. Use a
@@ -359,6 +360,10 @@ when exact ranking is required.
 The crate version and base disk format are separate. 0.4.x writes TurboVec
 format v8 revision 1 and reads both v7 revision 2 and v8 revision 1. The SQLite
 shadow-table schema and delta records are unchanged from 0.3.x.
+
+To upgrade from 0.4.2 to 0.4.3, stop the processes using the extension,
+replace the library (or relink static builds), and restart. Existing indexes
+open directly without migration, rebuilding, or re-embedding.
 
 To upgrade a 0.3.x consumer, back up the database with SQLite's backup API (or
 copy it after a clean shutdown and WAL checkpoint), replace the extension,
