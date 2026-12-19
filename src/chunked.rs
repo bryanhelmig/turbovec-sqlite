@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_int};
 use std::io::{self, Read, Write};
 use std::marker::PhantomData;
@@ -52,8 +53,7 @@ const PLAN_KNN: c_int = 3;
 const PLAN_KIND_MASK: c_int = 0x0f;
 const PLAN_HAS_K: c_int = 0x10;
 const PLAN_HAS_OFFSET: c_int = 0x40;
-const PLAN_HAS_ROWID_FILTER: c_int = 0x80;
-const PLAN_ROWID_FILTER_IN: c_int = 0x100;
+const PLAN_HAS_ROWID_EQ: c_int = 0x80;
 
 /// Lowest host SQLite that exposes every API-table slot `turbovec0` reads. The
 /// project declares 3.44, but this is the version the module actually cannot
@@ -280,7 +280,8 @@ fn rhs_integer(info: *mut ffi::sqlite3_index_info, index: usize) -> Option<i64> 
     (value >= 0).then_some(value)
 }
 
-fn append_in_values(list: *mut ffi::sqlite3_value, ids: &mut Vec<u64>) -> Result<()> {
+fn visit_in_values(argument: usize, mut visit: impl FnMut(u64)) -> Result<()> {
+    let list = current_filter_argument(argument)?;
     let (first, next) = PLANNER_API
         .get()
         .and_then(|api| api.in_first.zip(api.in_next))
@@ -292,7 +293,7 @@ fn append_in_values(list: *mut ffi::sqlite3_value, ids: &mut Vec<u64>) -> Result
             ffi::SQLITE_INTEGER => {
                 let rowid = unsafe { ffi::sqlite3_value_int64(value) };
                 if let Ok(id) = u64::try_from(rowid) {
-                    ids.push(id);
+                    visit(id);
                 }
             }
             ffi::SQLITE_NULL => {}
@@ -1865,7 +1866,7 @@ impl TurboVecTable {
         // `_ids` changes with each statement but the chunks only at commit.
         // Apply this connection's unwritten changes, so a check inside a
         // write transaction compares like with like.
-        let mut expected: std::collections::HashSet<u64> = loaded.index.iter_ids().collect();
+        let mut expected: HashSet<u64> = loaded.index.iter_ids().collect();
         {
             let state = self
                 .state
@@ -2135,7 +2136,7 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
 
     fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
         let mut rowid = None;
-        let mut rowid_is_in = false;
+        let mut rowid_lists = Vec::new();
         let mut query = None;
         let mut unusable_query = false;
         let mut unusable_k = false;
@@ -2155,8 +2156,11 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
             }
             match (constraint.column(), constraint.operator()) {
                 (-1, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ) => {
-                    rowid = Some(index);
-                    rowid_is_in = vtab_in(current_index_info()?, index, -1)?;
+                    if vtab_in(current_index_info()?, index, -1)? {
+                        rowid_lists.push(index);
+                    } else {
+                        rowid = Some(index);
+                    }
                 }
                 (COL_EMBEDDING, IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_MATCH) => {
                     query = Some(index)
@@ -2212,21 +2216,29 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
                 argument += 1;
                 plan |= PLAN_HAS_OFFSET;
             }
+            // The optional point lookup comes first, followed by every IN
+            // list. Intersect them before ranking so predicate order cannot
+            // change which rows qualify for the top k.
+            let filtered = rowid.is_some() || !rowid_lists.is_empty();
             if let Some(rowid) = rowid {
-                if rowid_is_in && !vtab_in(current_index_info()?, rowid, 1)? {
-                    return Ok(false);
-                }
                 let mut usage = info.constraint_usage(rowid);
                 usage.set_argv_index(argument);
                 usage.set_omit(true);
-                plan |= PLAN_HAS_ROWID_FILTER;
-                if rowid_is_in {
-                    plan |= PLAN_ROWID_FILTER_IN;
+                argument += 1;
+                plan |= PLAN_HAS_ROWID_EQ;
+            }
+            for list in rowid_lists {
+                if !vtab_in(current_index_info()?, list, 1)? {
+                    return Ok(false);
                 }
+                let mut usage = info.constraint_usage(list);
+                usage.set_argv_index(argument);
+                usage.set_omit(true);
+                argument += 1;
             }
             info.set_order_by_consumed(ordered_by_score_desc);
             info.set_idx_num(plan);
-            info.set_idx_str(if rowid.is_some() {
+            info.set_idx_str(if filtered {
                 "knn+rowid-allowlist"
             } else {
                 "knn"
@@ -2242,7 +2254,7 @@ unsafe impl<'vtab> VTab<'vtab> for TurboVecTable {
         } else if unusable_query {
             // Another join order can supply the query vector.
             return Ok(false);
-        } else if let Some(rowid) = rowid {
+        } else if let Some(rowid) = rowid.or_else(|| rowid_lists.first().copied()) {
             let mut usage = info.constraint_usage(rowid);
             usage.set_argv_index(1);
             usage.set_omit(true);
@@ -2662,12 +2674,15 @@ unsafe impl VTabCursor for TurboVecCursor<'_> {
                     )));
                 }
                 let mut argument = 2;
-                let count: i64 = args.get(1)?;
                 let k = if plan & PLAN_HAS_K != 0 {
+                    let Some(count) = args.get::<Option<i64>>(1)? else {
+                        return Ok(());
+                    };
                     self.k = Some(count);
                     usize::try_from(count)
                         .map_err(|_| error("k must be a non-negative SQLite INTEGER"))?
                 } else {
+                    let count: i64 = args.get(1)?;
                     let offset = if plan & PLAN_HAS_OFFSET != 0 {
                         argument += 1;
                         args.get::<i64>(2)?.max(0) as usize
@@ -2683,16 +2698,27 @@ unsafe impl VTabCursor for TurboVecCursor<'_> {
                     return Ok(());
                 }
                 let index = table.ensure_loaded(&mut state)?;
-                let allowlist = if plan & PLAN_HAS_ROWID_FILTER != 0 {
+                let allowlist = if argument < args.len() {
                     let mut ids = Vec::new();
-                    if plan & PLAN_ROWID_FILTER_IN != 0 {
-                        append_in_values(current_filter_argument(argument)?, &mut ids)?;
-                        ids.retain(|id| index.contains(*id));
-                    } else if let Some(rowid) = args.get::<Option<i64>>(argument)?
-                        && let Ok(id) = u64::try_from(rowid)
-                        && index.contains(id)
-                    {
-                        ids.push(id);
+                    if plan & PLAN_HAS_ROWID_EQ != 0 {
+                        if let Some(rowid) = args.get::<Option<i64>>(argument)?
+                            && let Ok(id) = u64::try_from(rowid)
+                        {
+                            ids.push(id);
+                        }
+                    } else {
+                        visit_in_values(argument, |id| ids.push(id))?;
+                    }
+                    ids.retain(|id| index.contains(*id));
+                    for other in argument + 1..args.len() {
+                        if ids.is_empty() {
+                            return Ok(());
+                        }
+                        let mut members = HashSet::new();
+                        visit_in_values(other, |id| {
+                            members.insert(id);
+                        })?;
+                        ids.retain(|id| members.contains(id));
                     }
                     if ids.is_empty() {
                         return Ok(());

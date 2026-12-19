@@ -47,8 +47,9 @@ plans at all. When the planner can see the `k` or `LIMIT` value, the module
 reports it as the plan's row count so surrounding joins are sized correctly.
 
 SQLite presents `IN` to `xBestIndex` as an equality constraint. The module uses
-SQLite's all-at-once IN API to receive the complete rowid set in one cursor
-call, drops IDs without vectors, and hands the remaining IDs to `IdMapIndex`.
+SQLite's all-at-once IN API to receive every rowid list in one cursor call.
+It intersects those lists with any point lookup, drops IDs without vectors,
+and hands the remaining IDs to `IdMapIndex`.
 Search selects candidates within the allowed set, so disallowed rows cannot
 consume the shortlist. Staged search can still miss a higher-scoring allowed
 row; the classic route computes exact top-k under the compressed score.

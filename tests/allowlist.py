@@ -119,6 +119,21 @@ def main() -> None:
 
         chosen = expected[0][0]
         assert search(connection, query, "rowid=?", (chosen,))[0][0] == chosen
+        # All rowid restrictions apply before ranking, independent of the
+        # order of the predicates. The best overall match is ineligible.
+        best, other, last = (full[i][0] for i in (0, 40, 100))
+        for a, b in (
+            (f"rowid={other}", f"rowid in ({best},{other})"),
+            (f"rowid in ({best},{other})", f"rowid in ({other},{last})"),
+        ):
+            for first, second in ((a, b), (b, a)):
+                for extra, tail in ((" and k=1", ""), ("", "limit 1")):
+                    result = search(connection, query, f"{first} and {second}{extra}", tail=tail)
+                    assert [row[0] for row in result] == [other], (first, second, result)
+        assert search(
+            connection, query, f"rowid in ({best},{other}) and rowid in ({last},9999) and k=1",
+            tail="",
+        ) == []
         for predicate_null in ("rowid=?", "rowid in (?)"):
             assert search(connection, query, predicate_null, (None,)) == []
             assert connection.execute(
@@ -151,7 +166,7 @@ def main() -> None:
         # The vector is constant but k depends on the outer loop. The same
         # cursor is filtered repeatedly, including a zero-result iteration.
         connection.execute("create table sizes(n integer)")
-        connection.executemany("insert into sizes values (?)", [(1,), (0,), (5,)])
+        connection.executemany("insert into sizes values (?)", [(1,), (0,), (None,), (5,)])
         batch = connection.execute(
             "select sizes.n,v.rowid,v.k from vectors v join sizes on v.k=sizes.n "
             "where v.embedding match ? order by sizes.n,v.score desc,v.rowid", (query,)
